@@ -203,8 +203,16 @@ run = "vercel board whoami"
 description = "Run the Vercel Board viewer locally on 127.0.0.1:4747"
 run = "board inspect --port 4747 --no-open"
 
+[tasks."e2e:install"]
+description = "Install Docker Compose E2E dependencies (auto-runs before e2e tasks when needed)"
+hide = true
+sources = ["tests/e2e/package.json", "tests/e2e/package-lock.json"]
+outputs = ["tests/e2e/node_modules/.package-lock.json"]
+run = "npm --prefix tests/e2e ci"
+
 [tasks.e2e]
 description = "Run Docker Compose end-to-end swarm tests (reuses warm stack via vitecompose)"
+depends = ["e2e:install"]
 usage = '''
 example "mise run e2e" header="Run the full E2E suite against the warm Docker Compose stack"
 '''
@@ -212,6 +220,7 @@ run = "npm --prefix tests/e2e run e2e"
 
 [tasks."e2e:one"]
 description = "Run a subset of Docker Compose E2E tests by file path or test name filter"
+depends = ["e2e:install"]
 dir = "tests/e2e"
 usage = '''
 arg "[filter]" help="Test file path (e.g. tests/e2e/src/tests/durability.test.ts or durability) or test name regex"
@@ -249,16 +258,17 @@ if [ -n "$filter" ]; then
   fi
 fi
 if [ -n "$file" ] && [ -n "$test_name" ]; then
-  exec npx vitest run "$file" -t "$test_name"
+  exec npx --no-install vitest run "$file" -t "$test_name"
 elif [ -n "$file" ]; then
-  exec npx vitest run "$file"
+  exec npx --no-install vitest run "$file"
 else
-  exec npx vitest run -t "$test_name"
+  exec npx --no-install vitest run -t "$test_name"
 fi
 '''
 
 [tasks."e2e:fresh"]
 description = "Run Docker Compose E2E tests on a fresh stack (deleted afterward)"
+depends = ["e2e:install"]
 env = { SWARM_E2E_FRESH = "1", VITECOMPOSE_PROJECT = "bordr-swarm-e2e-fresh" }
 usage = '''
 example "mise run e2e:fresh" header="Run full E2E suite on a clean throwaway Docker Compose stack"
