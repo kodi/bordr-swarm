@@ -27,6 +27,14 @@ export interface LiveAgent {
   cwd?: string;
 }
 
+export interface RuntimeTab {
+  /** Herdr `tab_id` or Rex `window_id`. */
+  tabId: string;
+  /** Herdr `workspace_id` or Rex `session_id`. */
+  groupId?: string;
+  label: string;
+}
+
 export interface RuntimeSnapshot {
   tabIds: Set<string>;
   /** Keyed by `paneId`. Absent means no live agent process (exited or closed). */
@@ -79,10 +87,12 @@ export interface WorkerRuntime {
   restartInPane(opts: RestartInPaneOptions): Promise<SpawnSessionResult>;
   prompt(ref: SessionRef, text: string): Promise<void>;
   snapshot(refs: readonly SnapshotRef[]): Promise<RuntimeSnapshot>;
+  /** Lists all open tabs (Herdr) or windows across sessions (Rex). */
+  listTabs(): Promise<RuntimeTab[]>;
   /** Lists all live swarm-managed agents (used by orphan sweep and `status`). */
   listLiveAgents(): Promise<LiveAgent[]>;
   rename(ref: SessionRef, label: string): Promise<void>;
-  close(ref: SessionRef): Promise<void>;
+  close(ref: Pick<SessionRef, "tabId"> & { groupId?: string }): Promise<void>;
   removeWorktree?(ref: SessionRef): Promise<void>;
   readTail(ref: SessionRef, lines: number): Promise<string>;
 }

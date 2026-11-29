@@ -1,89 +1,56 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { waitFor } from "vitecompose/core";
 import { expect } from "vitest";
-import { BoardClient, type ExecRunner } from "../../../../src/lib/board.ts";
-import { test } from "../fixtures/swarm-test.ts";
-
-const execFileAsync = promisify(execFile);
+import type { ExecRunner } from "../../../../src/lib/board.ts";
+import { readAllMachineRegistryEntries } from "../../../../src/lib/registry.ts";
+import { ALL_WORKERS, test } from "../fixtures/swarm-test.ts";
 
 test("both `vb` and `vercel board` authenticate and run against the self-hosted container board without vercel login", async ({
-  compose,
   swarm,
 }) => {
-  // 1. Host-side `vb` against ephemeral host port
-  const hostWhoami = await swarm.vbJson<Record<string, unknown>>(["whoami"]);
+  // 1. Host-side `vb` against ephemeral host port via BoardClient
+  const hostWhoami = await swarm.board.whoami();
   expect(String(hostWhoami.handle ?? "")).toContain("owner");
 
   // 2. Container-side `vercel board` against http://board:4100/api/board with NO ~/.config/com.vercel.cli login
-  const vercelWhoami = await compose.exec("worker-1", [
-    "vercel",
-    "board",
-    "whoami",
-    "--json",
-    "--url",
-    "http://board:4100/api/board",
-  ]);
-  expect(vercelWhoami.status, `stderr=${vercelWhoami.stderr}`).toBe(0);
-  const parsed = JSON.parse(vercelWhoami.stdout) as Record<string, unknown>;
-  expect(String(parsed.handle ?? "")).toContain("owner");
+  const vercelBoard = swarm.workerBoard("worker-1", { binary: "vercel" });
+  const containerWhoami = await vercelBoard.whoami();
+  expect(String(containerWhoami.handle ?? "")).toContain("owner");
 
-  // 3. Verify `vercel board` can post and read on the self-hosted board
-  const postRes = await compose.exec("worker-1", [
-    "vercel",
-    "board",
-    "post",
-    "smoke",
-    "hello from vercel cli",
-    "--as",
-    "cli-smoke",
-    "--json",
-    "--url",
-    "http://board:4100/api/board",
-  ]);
-  expect(postRes.status, `stderr=${postRes.stderr}`).toBe(0);
-  const posted = JSON.parse(postRes.stdout) as { message?: { id?: string } };
-  expect(posted.message?.id).toBeTruthy();
+  // 3. Verify `vercel board` can post and host `vb` can read back via Zod-validated BoardClient
+  const postedId = await vercelBoard.postMessage("smoke", "hello from vercel cli", {
+    asProfile: "cli-smoke",
+  });
+  expect(postedId).toBeTruthy();
 
-  const readBack = await swarm.vbJson<{ message?: { text?: string } }>([
-    "read",
-    posted.message!.id!,
-  ]);
-  expect(readBack.message?.text).toBe("hello from vercel cli");
+  const readBack = await swarm.board.readThread(postedId);
+  expect(readBack.message.text).toBe("hello from vercel cli");
 });
 
 test("workers automatically publish their capabilities to #swarm/registry on boot", async ({
   swarm,
 }) => {
-  // Wait for both worker-1 and worker-2 to publish registry entries after reset/restart.
-  const deadline = Date.now() + 30_000;
-  let texts: string[] = [];
-  while (Date.now() < deadline) {
-    try {
-      const channel = await swarm.vbJson<{ threads?: Array<{ message?: { text?: string } }> }>([
-        "read",
-        "swarm/registry",
-      ]);
-      texts = (channel.threads ?? []).map((t) => String(t.message?.text ?? ""));
-      if (
-        texts.some((t) => t.includes('"worker-1"')) &&
-        texts.some((t) => t.includes('"worker-2"')) &&
-        texts.some((t) => t.includes('"worker-3"'))
-      ) {
-        break;
-      }
-    } catch {
-      // Channel may not exist yet before the first worker tick.
-    }
-    await new Promise((r) => setTimeout(r, 500));
-  }
+  // Wait for all workers to publish Zod-validated MachineRegistryEntry cards to #swarm/registry.
+  const entries = await waitFor(
+    () => readAllMachineRegistryEntries(swarm.board, "swarm/registry"),
+    (list) => ALL_WORKERS.every((w) => list.some((entry) => entry.machine === w)),
+    {
+      timeoutMs: 30_000,
+      intervalMs: 500,
+      describe: "all workers publishing valid registry cards to #swarm/registry",
+      summarize: (list) => list.map((e) => ({ machine: e.machine, runtime: e.runtime })),
+    },
+  );
 
-  expect(texts.some((t) => t.includes('"worker-1"') && t.includes('"demo-app"'))).toBe(true);
-  expect(texts.some((t) => t.includes('"worker-2"') && t.includes('"demo-app"'))).toBe(true);
-  expect(
-    texts.some(
-      (t) => t.includes('"worker-3"') && t.includes('"demo-app"') && t.includes('"runtime": "rex"'),
-    ),
-  ).toBe(true);
+  const byMachine = new Map(entries.map((entry) => [entry.machine, entry]));
+
+  expect(byMachine.get("worker-1")?.projects.some((p) => p.slug === "demo-app")).toBe(true);
+  expect(byMachine.get("worker-1")?.runtime).toBe("herdr");
+
+  expect(byMachine.get("worker-2")?.projects.some((p) => p.slug === "demo-app")).toBe(true);
+  expect(byMachine.get("worker-2")?.runtime).toBe("herdr");
+
+  expect(byMachine.get("worker-3")?.projects.some((p) => p.slug === "demo-app")).toBe(true);
+  expect(byMachine.get("worker-3")?.runtime).toBe("rex");
 });
 
 test("BoardClient.listTasks paginates across multiple pages with --after against real @vercel/board", async ({
@@ -101,28 +68,15 @@ test("BoardClient.listTasks paginates across multiple pages with --after against
 
   const pageArgs: string[][] = [];
   const warnings: string[] = [];
-  const runner: ExecRunner = async (cmd, args, opts) => {
+  const spyingRunner: ExecRunner = async (cmd, args, opts) => {
     pageArgs.push(args);
-    const res = await execFileAsync(cmd, args, {
-      encoding: "utf8",
-      timeout: opts?.timeoutMs ?? 30_000,
-      env: {
-        ...process.env,
-        BOARD_URL: swarm.config.boardUrl,
-        BOARD_TOKEN: swarm.config.boardToken,
-      },
-    });
-    return { stdout: res.stdout, stderr: res.stderr };
+    return swarm.board.runner(cmd, args, opts);
   };
 
-  const client = new BoardClient(
-    {
-      url: swarm.config.boardUrl,
-      binary: swarm.vbBin,
-      onWarn: (msg) => warnings.push(msg),
-    },
-    runner,
-  );
+  const client = swarm.createBoardClient({
+    runner: spyingRunner,
+    onWarn: (msg) => warnings.push(msg),
+  });
 
   // Page size 5 over 12 tasks => 5 + 5 + 2 (short final page must terminate cleanly even if cursor is non-null).
   const listed = await client.listTasks("projects/pagination-test", { state: "open", limit: 5 });

@@ -1,26 +1,6 @@
 import { waitFor } from "vitecompose/core";
 import { expect } from "vitest";
-import { shortTaskId, test, type WorkerName } from "../fixtures/swarm-test.ts";
-
-const SWARM_JSON = "/var/lib/swarm/config/swarm.json";
-
-async function setIntervals(
-  exec: (worker: WorkerName, cmd: string[]) => Promise<{ status: number | null; stderr: string }>,
-  worker: WorkerName,
-  pollSeconds: number,
-  reconcileSeconds: number,
-): Promise<void> {
-  const script = [
-    "const fs=require('fs');",
-    `const p=${JSON.stringify(SWARM_JSON)};`,
-    "const c=JSON.parse(fs.readFileSync(p,'utf8'));",
-    `c.workerDefaults.pollIntervalSeconds=${pollSeconds};`,
-    `c.workerDefaults.reconcileIntervalSeconds=${reconcileSeconds};`,
-    "fs.writeFileSync(p,JSON.stringify(c,null,2));",
-  ].join("");
-  const res = await exec(worker, ["node", "-e", script]);
-  if (res.status !== 0) throw new Error(`could not rewrite ${SWARM_JSON}: ${res.stderr}`);
-}
+import { shortTaskId, test } from "../fixtures/swarm-test.ts";
 
 test("mixed fleet routes runtime=rex to worker-3 and runtime=herdr to Herdr workers, runs real Rex window, commits, and closes window", async ({
   compose,
@@ -68,8 +48,7 @@ test("Rex worker runs event-driven via RexEventSource with polling slowed to 120
   compose,
   swarm,
 }) => {
-  const exec = (w: WorkerName, cmd: string[]) => compose.exec(w, cmd);
-  await setIntervals(exec, "worker-3", 120, 120);
+  await swarm.setWorkerIntervals("worker-3", { pollSeconds: 120, reconcileSeconds: 120 });
   await swarm.restartDispatcher("worker-3");
 
   await waitFor(
@@ -143,12 +122,7 @@ test("Rex worker runs review round, survives dispatcher restart mid-review, and 
   const sid = shortTaskId(id);
   await waitFor(
     () => swarm.readDispatcherState("worker-3"),
-    (state) => {
-      const active = state?.activeWorkers as
-        | Record<string, { phase?: { kind?: string } }>
-        | undefined;
-      return active?.[id]?.phase?.kind === "reviewing";
-    },
+    (state) => state?.activeWorkers[id]?.phase.kind === "reviewing",
     { timeoutMs: 45_000, intervalMs: 200, describe: "worker-3 entering reviewing phase" },
   );
 
@@ -161,6 +135,12 @@ test("Rex worker runs review round, survives dispatcher restart mid-review, and 
   );
   const implWin = tabsInReview.find((t) => t.label.includes("[IN-REVIEW r1]"))!;
   const reviewWin = tabsInReview.find((t) => t.label.includes(`review-${sid}`))!;
+
+  await waitFor(
+    () => swarm.listWorkerAgents("worker-3"),
+    (agents) => agents.some((a) => a.tabId === reviewWin.tabId && a.status === "working"),
+    { timeoutMs: 20_000, intervalMs: 200, describe: "Rex reviewer agent working mid-review" },
+  );
 
   await swarm.restartDispatcher("worker-3");
   await waitFor(
@@ -189,7 +169,7 @@ test("Rex worker runs review round, survives dispatcher restart mid-review, and 
 
   await waitFor(
     () => swarm.listWorkerTabs("worker-3"),
-    (tabs) => !tabs.some((t) => t.tab_id === implWin.tab_id || t.tab_id === reviewWin.tab_id),
+    (tabs) => !tabs.some((t) => t.tabId === implWin.tabId || t.tabId === reviewWin.tabId),
     {
       timeoutMs: 20_000,
       intervalMs: 500,

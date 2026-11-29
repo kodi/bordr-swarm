@@ -247,4 +247,55 @@ describe("BoardClient error surfacing", () => {
     });
     assert.equal(isClaimConflictError(authErr), false);
   });
+
+  it("createTask passes channel, text, labels, and --as profile and normalizes the returned task", async () => {
+    let seenCmd = "";
+    let seenArgs: string[] = [];
+    const runner: ExecRunner = async (cmd, args) => {
+      seenCmd = cmd;
+      seenArgs = args;
+      return {
+        stdout: JSON.stringify({
+          message: {
+            id: "msg_abc12345_1",
+            channel: "projects/demo-app",
+            text: "Ship feature",
+            labels: ["runtime=rex", "machine=worker-3"],
+            task: { state: "ready" },
+          },
+        }),
+        stderr: "",
+      };
+    };
+
+    const client = new BoardClient(
+      { binary: "vb", url: "http://127.0.0.1:4100/api/board" },
+      runner,
+    );
+    const created = await client.createTask("#projects/demo-app", "Ship feature", {
+      labels: ["runtime=rex", "machine=worker-3"],
+      asProfile: "lead",
+    });
+
+    assert.equal(seenCmd, "vb");
+    assert.deepEqual(seenArgs, [
+      "tasks",
+      "create",
+      "projects/demo-app",
+      "Ship feature",
+      "--label",
+      "runtime=rex",
+      "--label",
+      "machine=worker-3",
+      "--json",
+      "--as",
+      "lead",
+      "--url",
+      "http://127.0.0.1:4100/api/board",
+    ]);
+    assert.equal(created.id, "msg_abc12345_1");
+    assert.equal(created.channel, "projects/demo-app");
+    assert.equal(created.state, "ready");
+    assert.deepEqual(created.labels, { runtime: "rex", machine: "worker-3" });
+  });
 });

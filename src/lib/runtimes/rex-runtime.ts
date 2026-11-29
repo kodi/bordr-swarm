@@ -9,6 +9,7 @@ import {
   type LiveAgent,
   type RestartInPaneOptions,
   type RuntimeSnapshot,
+  type RuntimeTab,
   type SessionRef,
   type SnapshotRef,
   type SpawnSessionOptions,
@@ -266,6 +267,32 @@ export class RexRuntime implements WorkerRuntime {
     return { tabIds, agentsByPane };
   }
 
+  async listTabs(): Promise<RuntimeTab[]> {
+    const sessions = await this.client.listSessions();
+    const lists = await Promise.all(
+      sessions.map((session) =>
+        this.client.listWindows(session.session_id).catch((err) => {
+          if (err instanceof RexNotFoundError) return null;
+          throw err;
+        }),
+      ),
+    );
+    const tabs: RuntimeTab[] = [];
+    for (let i = 0; i < sessions.length; i += 1) {
+      const winList = lists[i];
+      if (!winList) continue;
+      const groupId = sessions[i]!.session_id;
+      for (const win of winList.windows) {
+        tabs.push({
+          tabId: win.window_id,
+          groupId,
+          label: win.label,
+        });
+      }
+    }
+    return tabs;
+  }
+
   async listLiveAgents(): Promise<LiveAgent[]> {
     const sessions = await this.client.listSessions();
     const nowMs = this.now();
@@ -327,7 +354,7 @@ export class RexRuntime implements WorkerRuntime {
     await this.client.renameWindow(ref.tabId, label, { sessionId: ref.groupId || undefined });
   }
 
-  async close(ref: SessionRef): Promise<void> {
+  async close(ref: Pick<SessionRef, "tabId"> & { groupId?: string }): Promise<void> {
     await this.client.closeWindow(ref.tabId, { sessionId: ref.groupId || undefined });
   }
 

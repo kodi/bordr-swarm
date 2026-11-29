@@ -2,27 +2,6 @@ import { waitFor } from "vitecompose/core";
 import { expect } from "vitest";
 import { shortTaskId, test, type WorkerName } from "../fixtures/swarm-test.ts";
 
-const SWARM_JSON = "/var/lib/swarm/config/swarm.json";
-
-/** Rewrites the worker's swarm.json intervals (the next dispatcher start picks them up). */
-async function setIntervals(
-  exec: (worker: WorkerName, cmd: string[]) => Promise<{ status: number | null; stderr: string }>,
-  worker: WorkerName,
-  pollSeconds: number,
-  reconcileSeconds: number,
-): Promise<void> {
-  const script = [
-    "const fs=require('fs');",
-    `const p=${JSON.stringify(SWARM_JSON)};`,
-    "const c=JSON.parse(fs.readFileSync(p,'utf8'));",
-    `c.workerDefaults.pollIntervalSeconds=${pollSeconds};`,
-    `c.workerDefaults.reconcileIntervalSeconds=${reconcileSeconds};`,
-    "fs.writeFileSync(p,JSON.stringify(c,null,2));",
-  ].join("");
-  const res = await exec(worker, ["node", "-e", script]);
-  if (res.status !== 0) throw new Error(`could not rewrite ${SWARM_JSON}: ${res.stderr}`);
-}
-
 async function tailProcesses(
   exec: (worker: WorkerName, cmd: string[]) => Promise<{ stdout: string }>,
   worker: WorkerName,
@@ -33,11 +12,9 @@ async function tailProcesses(
 }
 
 test("claims a new task from a live Board event and cleans up on its completion event, with polling slowed to 120s", async ({
-  compose,
   swarm,
 }) => {
-  const exec = (w: WorkerName, cmd: string[]) => compose.exec(w, cmd);
-  await setIntervals(exec, "worker-1", 120, 120);
+  await swarm.setWorkerIntervals("worker-1", { pollSeconds: 120, reconcileSeconds: 120 });
   await swarm.restartDispatcher("worker-1");
   await waitFor(
     () => swarm.readDispatcherLog("worker-1"),

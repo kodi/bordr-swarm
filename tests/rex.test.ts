@@ -22,6 +22,7 @@ import {
 } from "../src/lib/rex.ts";
 import { matchesMachineLabels } from "../src/lib/routing.ts";
 import { parseSwarmAgentNameFromWindowLabel, RexRuntime } from "../src/lib/runtimes/rex-runtime.ts";
+import { createWorkerRuntime } from "../src/lib/runtimes/index.ts";
 import { createGitWorktreeManager, resolveWorktreePath } from "../src/lib/worktree.ts";
 import { shouldWakeDispatcher } from "../src/reactors/dispatcher-wake.ts";
 import {
@@ -783,5 +784,81 @@ describe("apply:worker service PATH for Rex runtime", () => {
     });
     assert.ok(spacedUnit.includes('Environment="PATH='));
     assert.ok(spacedUnit.includes("/opt/Rex App/bin"));
+  });
+});
+
+describe("WorkerRuntime.listTabs, close(tab), and createWorkerRuntime runner injection", () => {
+  it("lists and closes tabs via HerdrRuntime with an injected runner", async () => {
+    const calls: Array<{ cmd: string; args: string[] }> = [];
+    const runner: RexExecRunner = async (cmd, args) => {
+      calls.push({ cmd, args });
+      if (args[0] === "tab" && args[1] === "list") {
+        return {
+          stdout: JSON.stringify({
+            result: {
+              tabs: [{ tab_id: "tab-1", workspace_id: "ws-1", label: "task-abc (claude)" }],
+            },
+          }),
+          stderr: "",
+        };
+      }
+      return { stdout: JSON.stringify({ result: {} }), stderr: "" };
+    };
+
+    const rt = createWorkerRuntime({ runtime: { kind: "herdr", target: "local" } }, { runner });
+    assert.equal(rt.kind, "herdr");
+
+    const tabs = await rt.listTabs();
+    assert.deepEqual(tabs, [{ tabId: "tab-1", groupId: "ws-1", label: "task-abc (claude)" }]);
+
+    await rt.close(tabs[0]!);
+    assert.deepEqual(calls, [
+      { cmd: "herdr", args: ["tab", "list"] },
+      { cmd: "herdr", args: ["tab", "close", "tab-1"] },
+    ]);
+  });
+
+  it("lists and closes windows across sessions via RexRuntime, skipping disappeared sessions", async () => {
+    const calls: Array<{ cmd: string; args: string[] }> = [];
+    const runner: RexExecRunner = async (cmd, args) => {
+      calls.push({ cmd, args });
+      if (args[0] === "ls") {
+        return {
+          stdout: JSON.stringify({
+            sessions: [
+              { session_id: "sess-1", label: "demo-app" },
+              { session_id: "sess-gone", label: "vanished" },
+            ],
+          }),
+          stderr: "",
+        };
+      }
+      if (args[0] === "window" && args[1] === "ls") {
+        const sid = args[args.indexOf("-s") + 1];
+        if (sid === "sess-gone") {
+          throw Object.assign(new Error('session "sess-gone" not found'), { code: 3 });
+        }
+        return {
+          stdout: JSON.stringify({
+            session_id: "sess-1",
+            windows: [{ window_id: "win-1", label: "task-xyz (claude)", layers: [] }],
+          }),
+          stderr: "",
+        };
+      }
+      return { stdout: "", stderr: "" };
+    };
+
+    const rt = createWorkerRuntime({ runtime: { kind: "rex" } }, { runner });
+    assert.equal(rt.kind, "rex");
+
+    const tabs = await rt.listTabs();
+    assert.deepEqual(tabs, [{ tabId: "win-1", groupId: "sess-1", label: "task-xyz (claude)" }]);
+
+    await rt.close(tabs[0]!);
+    assert.deepEqual(calls.at(-1), {
+      cmd: "rex",
+      args: ["window", "close", "-s", "sess-1", "win-1"],
+    });
   });
 });

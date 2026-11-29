@@ -109,7 +109,7 @@ export function resolveEventsConfig(swarm: Pick<SwarmConfig, "events">): EventsC
 
 /** Resolved machine worker runtime (`runtime` omitted defaults to Herdr with `herdrTarget` / `"local"`). */
 export function resolveMachineRuntime(
-  machine: Pick<MachineConfig, "runtime" | "herdrTarget">,
+  machine: Partial<Pick<MachineConfig, "runtime" | "herdrTarget">>,
 ): MachineRuntime {
   if (machine.runtime) return machine.runtime;
   return { kind: "herdr", target: machine.herdrTarget || "local" };

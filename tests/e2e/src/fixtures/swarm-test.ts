@@ -1,110 +1,108 @@
-import { resolve } from "node:path";
 import { injectStack, test as composeTest } from "vitecompose";
-import { runChecked, waitFor, type ComposeClient } from "vitecompose/core";
+import { waitFor, type ComposeClient } from "vitecompose/core";
+import {
+  normalizeBoardTask,
+  type BoardClient,
+  type BoardMessage,
+  type BoardTask,
+  type BoardTaskState,
+  type ExecRunner,
+} from "../../../../src/lib/board.ts";
+import { shortTaskId, workerBoardProfile } from "../../../../src/lib/routing.ts";
+import type { LiveAgent, RuntimeTab, WorkerRuntime } from "../../../../src/lib/runtime.ts";
+import {
+  PersistedDispatcherStateSchema,
+  SwarmConfigSchema,
+  type PersistedDispatcherState,
+} from "../../../../src/lib/schemas.ts";
 import type { SwarmE2eConfig } from "../../compose.setup.ts";
+import {
+  ALL_WORKERS,
+  CONTAINER_BOARD_URL,
+  WORKER_RUNTIME_KIND,
+  createHostBoardClient,
+  createHostBoardRunner,
+  createWorkerBoardClient,
+  createWorkerRuntimes,
+  type WorkerName,
+} from "./clients.ts";
 
-export type WorkerName = "worker-1" | "worker-2" | "worker-3";
+export {
+  ALL_WORKERS,
+  CONTAINER_BOARD_URL,
+  WORKER_RUNTIME_KIND,
+  shortTaskId,
+  workerBoardProfile,
+  type WorkerName,
+};
 
-const ALL_WORKERS: readonly WorkerName[] = ["worker-1", "worker-2", "worker-3"];
-const REX_WORKERS = new Set<WorkerName>(["worker-3"]);
+const WORKER_SWARM_CONFIG_PATH = "/var/lib/swarm/config/swarm.json";
 
 export type E2eTaskSnapshot = {
   id: string;
   channel: string;
-  state: string;
+  state: BoardTaskState;
   text: string;
+  labels: Record<string, string>;
   assignee?: string;
-  replies: Array<{ id: string; text: string; profile?: string | null }>;
+  replies: BoardMessage[];
 };
 
 export type SwarmFixture = {
   config: SwarmE2eConfig;
-  vbBin: string;
-  vb: (
-    args: readonly string[],
-    opts?: { asProfile?: string; timeoutMs?: number },
-  ) => Promise<string>;
-  vbJson: <T = Record<string, unknown>>(
-    args: readonly string[],
-    opts?: { asProfile?: string; timeoutMs?: number },
-  ) => Promise<T>;
+  /** Host-side `BoardClient` wired to the test stack and test `AbortSignal`. */
+  board: BoardClient;
+  /** Create a custom host-side `BoardClient` (e.g. with a spying runner or `onWarn` hook). */
+  createBoardClient: (opts?: {
+    runner?: ExecRunner;
+    onWarn?: (message: string) => void;
+  }) => BoardClient;
+  /** Container-side `BoardClient` executing `vb` or `vercel board` inside a worker container. */
+  workerBoard: (worker: WorkerName, opts?: { binary?: "vb" | "vercel" }) => BoardClient;
+  /** Real `HerdrRuntime` or `RexRuntime` wired to the given worker container. */
+  workerRuntime: (worker: WorkerName) => WorkerRuntime;
   createTask: (
     channel: string,
     text: string,
     opts?: { labels?: readonly string[]; asProfile?: string },
-  ) => Promise<{ id: string }>;
+  ) => Promise<BoardTask>;
   readTask: (taskId: string) => Promise<E2eTaskSnapshot>;
   waitForTaskState: (
     taskId: string,
-    expected: string | readonly string[],
+    expected: BoardTaskState | readonly BoardTaskState[],
     opts?: { timeoutMs?: number },
   ) => Promise<E2eTaskSnapshot>;
-  listWorkerTabs: (worker: WorkerName) => Promise<Array<{ tab_id: string; label: string }>>;
-  closeWorkerTab: (worker: WorkerName, tabId: string) => Promise<void>;
-  listWorkerAgents: (
+  listWorkerTabs: (worker: WorkerName) => Promise<RuntimeTab[]>;
+  closeWorkerTab: (
     worker: WorkerName,
-  ) => Promise<Array<{ name?: string; agent_status: string; tab_id?: string }>>;
-  readDispatcherState: (worker: WorkerName) => Promise<Record<string, unknown> | null>;
+    tab: string | Pick<RuntimeTab, "tabId" | "groupId">,
+  ) => Promise<void>;
+  listWorkerAgents: (worker: WorkerName) => Promise<LiveAgent[]>;
+  readDispatcherState: (worker: WorkerName) => Promise<PersistedDispatcherState | null>;
   readDispatcherLog: (worker: WorkerName) => Promise<string>;
+  setWorkerIntervals: (
+    worker: WorkerName,
+    opts: { pollSeconds: number; reconcileSeconds: number },
+  ) => Promise<void>;
   stopDispatcher: (worker: WorkerName, opts?: { kill?: boolean }) => Promise<void>;
   startDispatcher: (worker: WorkerName) => Promise<void>;
   restartDispatcher: (worker: WorkerName, opts?: { kill?: boolean }) => Promise<void>;
   releaseGate: (worker: WorkerName, gatePath: string) => Promise<void>;
 };
 
-const VB_BIN = resolve(import.meta.dirname, "../../node_modules/.bin/vb");
-
-export function shortTaskId(taskId: string): string {
-  const msgUuid = /^msg_([a-zA-Z0-9]{8})/.exec(taskId);
-  if (msgUuid?.[1]) return msgUuid[1];
-  return taskId.replace(/^#/, "").slice(0, 12);
-}
-
-function parseTaskSnapshot(raw: Record<string, unknown>): E2eTaskSnapshot {
-  const msg = (raw.message ?? raw) as Record<string, unknown>;
-  const taskMeta = (msg.task ?? {}) as Record<string, unknown>;
-  const claim = (taskMeta.claim ?? {}) as Record<string, unknown>;
-  const rawReplies = Array.isArray(raw.replies)
-    ? (raw.replies as Array<Record<string, unknown>>)
-    : [];
-
-  const assignee =
-    typeof claim.profile === "string"
-      ? claim.profile
-      : typeof claim.actor === "string"
-        ? claim.actor
-        : typeof claim.by === "string"
-          ? claim.by
-          : undefined;
-
-  return {
-    id: String(msg.id ?? ""),
-    channel: String(msg.channel ?? ""),
-    state: String(taskMeta.state ?? "unknown").toLowerCase(),
-    text: String(msg.text ?? ""),
-    assignee,
-    replies: rawReplies.map((r) => {
-      const by = (r.by ?? {}) as Record<string, unknown>;
-      return {
-        id: String(r.id ?? ""),
-        text: String(r.text ?? ""),
-        profile: typeof by.profile === "string" ? by.profile : null,
-      };
-    }),
-  };
-}
-
 async function execWorkerChecked(
   compose: ComposeClient,
   worker: WorkerName,
   args: readonly string[],
-): Promise<void> {
-  const res = await compose.exec(worker, args);
+  opts?: { input?: string },
+): Promise<string> {
+  const res = await compose.exec(worker, args, opts);
   if (res.status !== 0) {
     throw new Error(
       `${args.join(" ")} failed on ${worker}: stdout=${res.stdout} stderr=${res.stderr}`,
     );
   }
+  return res.stdout;
 }
 
 async function resetSwarmEnvironment(
@@ -137,82 +135,65 @@ export const test = composeTest.extend(
     const config = injectStack("swarmE2e");
     evidence.markSensitive(config.boardToken);
     evidence.watchServices({
-      services: ["board", "worker-1", "worker-2", "worker-3"],
+      services: ["board", ...ALL_WORKERS],
       tailLines: 120,
     });
 
     await resetSwarmEnvironment(fileCompose, config);
 
-    const runVb = async (
-      args: readonly string[],
-      opts?: { asProfile?: string; timeoutMs?: number; unsignaled?: boolean },
-    ): Promise<string> => {
-      const fullArgs = [...args, "--url", config.boardUrl];
-      if (opts?.asProfile) {
-        fullArgs.push("--as", opts.asProfile);
-      }
-      const result = await runChecked(VB_BIN, fullArgs, {
-        env: { ...process.env, BOARD_URL: config.boardUrl, BOARD_TOKEN: config.boardToken },
-        timeoutMs: opts?.timeoutMs ?? 30_000,
-        signal: opts?.unsignaled ? undefined : signal,
-      });
-      return result.stdout;
-    };
-
-    const vbJson = async <T = Record<string, unknown>>(
-      args: readonly string[],
-      opts?: { asProfile?: string; timeoutMs?: number; unsignaled?: boolean },
-    ): Promise<T> => {
-      const stdout = await runVb([...args, "--json"], opts);
-      return JSON.parse(stdout.trim()) as T;
-    };
+    const hostRunner = createHostBoardRunner(config, { signal });
+    const board = createHostBoardClient(config, { runner: hostRunner });
+    const unsignaledBoard = createHostBoardClient(config);
+    const runtimes = createWorkerRuntimes(compose);
 
     evidence.add("board tasks snapshot", async () => {
       try {
-        return await runVb(["tasks", "projects/", "--state", "all", "--json"], {
-          unsignaled: true,
-        });
+        const tasks = await unsignaledBoard.listTasks("projects/", { state: "all" });
+        return JSON.stringify(tasks, null, 2);
       } catch (error) {
         return `could not list tasks: ${String(error)}`;
       }
     });
 
     const readTask = async (taskId: string): Promise<E2eTaskSnapshot> => {
-      const raw = await vbJson<Record<string, unknown>>(["read", taskId]);
-      return parseTaskSnapshot(raw);
+      const thread = await board.readThread(taskId);
+      const task = normalizeBoardTask(thread.message);
+      if (!task) {
+        throw new Error(
+          `readThread(${taskId}) returned message without task metadata: ${JSON.stringify(thread.message)}`,
+        );
+      }
+      return {
+        id: task.id,
+        channel: task.channel,
+        state: task.state,
+        text: task.text,
+        labels: task.labels,
+        assignee: task.assignee,
+        replies: thread.replies,
+      };
     };
 
     const runDispatcherCtl = async (worker: WorkerName, args: readonly string[]): Promise<void> => {
-      const res = await compose.exec(worker, ["dispatcher-ctl", ...args]);
-      if (res.status !== 0) {
-        throw new Error(
-          `dispatcher-ctl ${args.join(" ")} failed on ${worker}: stdout=${res.stdout} stderr=${res.stderr}`,
-        );
-      }
+      await execWorkerChecked(compose, worker, ["dispatcher-ctl", ...args]);
     };
 
     const swarm: SwarmFixture = {
       config,
-      vbBin: VB_BIN,
-      vb: (args, opts) => runVb(args, opts),
-      vbJson: (args, opts) => vbJson(args, opts),
-      createTask: async (channel, text, opts) => {
-        const args = ["tasks", "create", channel, text];
-        for (const label of opts?.labels ?? []) {
-          args.push("--label", label);
-        }
-        const raw = await vbJson<Record<string, unknown>>(args, { asProfile: opts?.asProfile });
-        const msg = (raw.task ?? raw.message ?? raw) as Record<string, unknown>;
-        const id = String(msg.id ?? "");
-        if (!id) {
-          throw new Error(`Unexpected tasks create response: ${JSON.stringify(raw)}`);
-        }
-        return { id };
-      },
+      board,
+      createBoardClient: (opts) =>
+        createHostBoardClient(config, {
+          signal,
+          runner: opts?.runner ?? hostRunner,
+          onWarn: opts?.onWarn,
+        }),
+      workerBoard: (worker, opts) => createWorkerBoardClient(compose, worker, opts),
+      workerRuntime: (worker) => runtimes[worker],
+      createTask: (channel, text, opts) => board.createTask(channel, text, opts),
       readTask,
       waitForTaskState: async (taskId, expected, opts) => {
-        const allowed = new Set(Array.isArray(expected) ? expected : [expected]);
-        const terminal = new Set(["completed", "failed", "canceled"]);
+        const allowed = new Set<BoardTaskState>(Array.isArray(expected) ? expected : [expected]);
+        const terminal = new Set<BoardTaskState>(["completed", "failed", "canceled"]);
         return waitFor(
           () => readTask(taskId),
           (task) => {
@@ -238,73 +219,10 @@ export const test = composeTest.extend(
           },
         );
       },
-      listWorkerTabs: async (worker) => {
-        if (REX_WORKERS.has(worker)) {
-          const lsRes = await compose.exec(worker, ["rex", "ls", "--json"]);
-          if (lsRes.status !== 0) {
-            throw new Error(`rex ls failed on ${worker}: ${lsRes.stderr}`);
-          }
-          const sessions =
-            (
-              JSON.parse(lsRes.stdout) as {
-                sessions?: Array<{ session_id: string; label: string }>;
-              }
-            ).sessions ?? [];
-          const tabs: Array<{ tab_id: string; label: string }> = [];
-          for (const s of sessions) {
-            const winRes = await compose.exec(worker, [
-              "rex",
-              "window",
-              "ls",
-              "-s",
-              s.session_id,
-              "--json",
-            ]);
-            if (winRes.status !== 0) continue;
-            const wins =
-              (
-                JSON.parse(winRes.stdout) as {
-                  windows?: Array<{ window_id: string; label: string }>;
-                }
-              ).windows ?? [];
-            for (const w of wins) {
-              tabs.push({ tab_id: w.window_id, label: w.label });
-            }
-          }
-          return tabs;
-        }
-        const res = await compose.exec(worker, ["herdr", "tab", "list"]);
-        if (res.status !== 0) {
-          throw new Error(`herdr tab list failed on ${worker}: ${res.stderr}`);
-        }
-        const parsed = JSON.parse(res.stdout) as {
-          result?: { tabs?: Array<{ tab_id: string; label: string }> };
-        };
-        return parsed.result?.tabs ?? [];
-      },
-      closeWorkerTab: async (worker, tabId) => {
-        if (REX_WORKERS.has(worker)) {
-          const res = await compose.exec(worker, ["rex", "window", "close", tabId]);
-          if (res.status !== 0) {
-            throw new Error(`rex window close ${tabId} failed on ${worker}: ${res.stderr}`);
-          }
-          return;
-        }
-        const res = await compose.exec(worker, ["herdr", "tab", "close", tabId]);
-        if (res.status !== 0) {
-          throw new Error(`herdr tab close ${tabId} failed on ${worker}: ${res.stderr}`);
-        }
-      },
-      listWorkerAgents: async (worker) => {
-        const res = await compose.exec(worker, ["herdr", "agent", "list"]);
-        if (res.status !== 0) {
-          throw new Error(`herdr agent list failed on ${worker}: ${res.stderr}`);
-        }
-        const parsed = JSON.parse(res.stdout) as {
-          result?: { agents?: Array<{ name?: string; agent_status: string; tab_id?: string }> };
-        };
-        return parsed.result?.agents ?? [];
-      },
+      listWorkerTabs: (worker) => runtimes[worker].listTabs(),
+      closeWorkerTab: (worker, tab) =>
+        runtimes[worker].close(typeof tab === "string" ? { tabId: tab } : tab),
+      listWorkerAgents: (worker) => runtimes[worker].listLiveAgents(),
       readDispatcherState: async (worker) => {
         const res = await compose.exec(worker, [
           "sh",
@@ -312,7 +230,8 @@ export const test = composeTest.extend(
           `cat /var/lib/swarm/dispatcher-${worker}.json 2>/dev/null || true`,
         ]);
         const trimmed = res.stdout.trim();
-        return trimmed ? (JSON.parse(trimmed) as Record<string, unknown>) : null;
+        if (!trimmed) return null;
+        return PersistedDispatcherStateSchema.parse(JSON.parse(trimmed));
       },
       readDispatcherLog: async (worker) => {
         const res = await compose.exec(worker, [
@@ -321,6 +240,24 @@ export const test = composeTest.extend(
           "cat /tmp/dispatcher.log 2>/dev/null || true",
         ]);
         return res.stdout;
+      },
+      setWorkerIntervals: async (worker, opts) => {
+        const raw = await execWorkerChecked(compose, worker, ["cat", WORKER_SWARM_CONFIG_PATH]);
+        const parsed = SwarmConfigSchema.parse(JSON.parse(raw));
+        const updated = SwarmConfigSchema.parse({
+          ...parsed,
+          workerDefaults: {
+            ...parsed.workerDefaults,
+            pollIntervalSeconds: opts.pollSeconds,
+            reconcileIntervalSeconds: opts.reconcileSeconds,
+          },
+        });
+        await execWorkerChecked(
+          compose,
+          worker,
+          ["sh", "-c", `cat > ${WORKER_SWARM_CONFIG_PATH}`],
+          { input: `${JSON.stringify(updated, null, 2)}\n` },
+        );
       },
       stopDispatcher: async (worker, opts) => {
         await runDispatcherCtl(worker, opts?.kill ? ["stop", "--kill"] : ["stop"]);

@@ -1,6 +1,6 @@
 import { waitFor } from "vitecompose/core";
 import { expect } from "vitest";
-import { shortTaskId, test } from "../fixtures/swarm-test.ts";
+import { shortTaskId, test, workerBoardProfile } from "../fixtures/swarm-test.ts";
 
 test("dispatcher-only restart mid-task restores persisted state, keeps live agent tab, and auto-closes on completion", async ({
   compose,
@@ -16,7 +16,7 @@ test("dispatcher-only restart mid-task restores persisted state, keeps live agen
   await swarm.waitForTaskState(id, "claimed", { timeoutMs: 30_000 });
   await waitFor(
     () => swarm.readDispatcherState("worker-1"),
-    (state) => Boolean(state?.activeWorkers && id in (state.activeWorkers as object)),
+    (state) => Boolean(state?.activeWorkers[id]),
     { timeoutMs: 20_000, intervalMs: 200, describe: "dispatcher state persisting active task" },
   );
 
@@ -37,7 +37,7 @@ test("dispatcher-only restart mid-task restores persisted state, keeps live agen
   // Confirm no duplicate tab was spawned and the original tab is still alive.
   const tabsAfter = await swarm.listWorkerTabs("worker-1");
   expect(tabsAfter.filter((t) => t.label.includes(sid))).toHaveLength(1);
-  expect(tabsAfter.some((t) => t.tab_id === origTab!.tab_id)).toBe(true);
+  expect(tabsAfter.some((t) => t.tabId === origTab!.tabId)).toBe(true);
 
   // Unblock the live agent so it commits and completes.
   await swarm.releaseGate("worker-1", gate);
@@ -60,7 +60,7 @@ test("dispatcher-only restart mid-task restores persisted state, keeps live agen
   // Restarted dispatcher must auto-close the original live tab once the task completes.
   await waitFor(
     () => swarm.listWorkerTabs("worker-1"),
-    (tabs) => !tabs.some((t) => t.tab_id === origTab!.tab_id),
+    (tabs) => !tabs.some((t) => t.tabId === origTab!.tabId),
     { timeoutMs: 20_000, intervalMs: 200, describe: "original tab auto-closed after restart" },
   );
 });
@@ -79,7 +79,7 @@ test("corrupt state file is quarantined and orphan sweep adopts live agent witho
   await swarm.waitForTaskState(id, "claimed", { timeoutMs: 30_000 });
   await waitFor(
     () => swarm.readDispatcherState("worker-1"),
-    (state) => Boolean(state?.activeWorkers && id in (state.activeWorkers as object)),
+    (state) => Boolean(state?.activeWorkers[id]),
     { timeoutMs: 20_000, intervalMs: 200, describe: "initial dispatcher state written" },
   );
 
@@ -122,7 +122,7 @@ test("corrupt state file is quarantined and orphan sweep adopts live agent witho
   // Original tab is still the only tab for this task.
   const tabsAfter = await swarm.listWorkerTabs("worker-1");
   expect(tabsAfter.filter((t) => t.label.includes(sid))).toHaveLength(1);
-  expect(tabsAfter.some((t) => t.tab_id === origTab!.tab_id)).toBe(true);
+  expect(tabsAfter.some((t) => t.tabId === origTab!.tabId)).toBe(true);
 
   await swarm.releaseGate("worker-1", gate);
 
@@ -142,13 +142,12 @@ test("corrupt state file is quarantined and orphan sweep adopts live agent witho
 
   await waitFor(
     () => swarm.listWorkerTabs("worker-1"),
-    (tabs) => !tabs.some((t) => t.tab_id === origTab!.tab_id),
+    (tabs) => !tabs.some((t) => t.tabId === origTab!.tabId),
     { timeoutMs: 20_000, intervalMs: 200, describe: "adopted tab auto-closed on completion" },
   );
 });
 
 test("orphan sweep releases dead claim back to ready when no state file and no live agent exist", async ({
-  compose,
   swarm,
 }) => {
   // Stop worker-1 so we can plant an untracked claim belonging to worker-1 without a live agent.
@@ -161,21 +160,10 @@ test("orphan sweep releases dead claim back to ready when no state file and no l
 
   // Claim from inside worker-1 so `vb` holds the local claim token on worker-1 (just as when
   // worker-1 originally claimed a task before losing its dispatcher state file and agent).
-  const workerProfile = `worker-worker-1-${shortTaskId(id)}`;
-  const claimRes = await compose.exec("worker-1", [
-    "vb",
-    "tasks",
-    "claim",
-    id,
-    "--lease",
-    "5m",
-    "--as",
-    workerProfile,
-    "--url",
-    "http://board:4100/api/board",
-    "--json",
-  ]);
-  expect(claimRes.status, `stderr=${claimRes.stderr} stdout=${claimRes.stdout}`).toBe(0);
+  await swarm.workerBoard("worker-1").claimTaskById(id, {
+    asProfile: workerBoardProfile("worker-1", id),
+    lease: "5m",
+  });
   expect((await swarm.readTask(id)).state).toBe("claimed");
 
   await swarm.startDispatcher("worker-1");
@@ -201,12 +189,7 @@ test("dispatcher restart during review phase processes reviewer verdict and clos
   // Wait until implementer hands off and the dispatcher enters the `reviewing` phase with a live reviewer agent.
   await waitFor(
     () => swarm.readDispatcherState("worker-1"),
-    (state) => {
-      const active = state?.activeWorkers as
-        | Record<string, { phase?: { kind?: string } }>
-        | undefined;
-      return active?.[id]?.phase?.kind === "reviewing";
-    },
+    (state) => state?.activeWorkers[id]?.phase.kind === "reviewing",
     { timeoutMs: 45_000, intervalMs: 200, describe: "dispatcher entering reviewing phase" },
   );
 
@@ -224,10 +207,7 @@ test("dispatcher restart during review phase processes reviewer verdict and clos
   // Wait for reviewer prompt delivery so the reviewer is actively working when we restart the dispatcher.
   await waitFor(
     () => swarm.listWorkerAgents("worker-1"),
-    (agents) =>
-      agents.some(
-        (a) => a.tab_id === reviewTab.tab_id && a.agent_status.toLowerCase() === "working",
-      ),
+    (agents) => agents.some((a) => a.tabId === reviewTab.tabId && a.status === "working"),
     { timeoutMs: 20_000, intervalMs: 200, describe: "reviewer agent working mid-review" },
   );
 
@@ -262,7 +242,7 @@ test("dispatcher restart during review phase processes reviewer verdict and clos
   // Both the implementer tab and reviewer tab must be closed automatically.
   await waitFor(
     () => swarm.listWorkerTabs("worker-1"),
-    (tabs) => !tabs.some((t) => t.tab_id === implTab.tab_id || t.tab_id === reviewTab.tab_id),
+    (tabs) => !tabs.some((t) => t.tabId === implTab.tabId || t.tabId === reviewTab.tabId),
     { timeoutMs: 20_000, intervalMs: 200, describe: "both implementer and reviewer tabs closed" },
   );
 });
@@ -286,7 +266,7 @@ test("parked [BLOCKED] tab preserves per-repo lock across dispatcher restart unt
 
   await waitFor(
     () => swarm.readDispatcherState("worker-1"),
-    (state) => Boolean(state?.parkedTabs && blockedId in (state.parkedTabs as object)),
+    (state) => Boolean(state?.parkedTabs[blockedId]),
     { timeoutMs: 20_000, intervalMs: 200, describe: "parked tab persisted to dispatcher state" },
   );
 
@@ -317,7 +297,7 @@ test("parked [BLOCKED] tab preserves per-repo lock across dispatcher restart unt
   expect((await swarm.readTask(secondId)).state).toBe("ready");
 
   // Once the operator closes the [BLOCKED] tab, the lock releases and the queued task completes.
-  await swarm.closeWorkerTab("worker-1", blockedTab.tab_id);
+  await swarm.closeWorkerTab("worker-1", blockedTab);
 
   const completed = await swarm.waitForTaskState(secondId, "completed", { timeoutMs: 60_000 });
   expect(completed.replies.some((r) => r.text.includes("fake-claude"))).toBe(true);

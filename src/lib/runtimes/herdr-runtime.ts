@@ -3,6 +3,7 @@ import type {
   LiveAgent,
   RestartInPaneOptions,
   RuntimeSnapshot,
+  RuntimeTab,
   SessionRef,
   SnapshotRef,
   SpawnSessionOptions,
@@ -128,6 +129,15 @@ export class HerdrRuntime implements WorkerRuntime {
     return { tabIds, agentsByPane };
   }
 
+  async listTabs(): Promise<RuntimeTab[]> {
+    const tabs = await this.client.listTabs();
+    return tabs.map((tab) => ({
+      tabId: tab.tab_id,
+      ...(tab.workspace_id ? { groupId: tab.workspace_id } : {}),
+      label: tab.label,
+    }));
+  }
+
   async listLiveAgents(): Promise<LiveAgent[]> {
     const agents = await this.client.listAgents();
     return agents.map(toLiveAgent);
@@ -137,7 +147,7 @@ export class HerdrRuntime implements WorkerRuntime {
     await this.client.renameTab(ref.tabId, label);
   }
 
-  async close(ref: SessionRef): Promise<void> {
+  async close(ref: Pick<SessionRef, "tabId"> & { groupId?: string }): Promise<void> {
     await this.client.closeTab(ref.tabId);
   }
 

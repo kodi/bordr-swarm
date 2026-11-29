@@ -619,6 +619,24 @@ export class BoardClient {
     };
   }
 
+  async createTask(
+    channel: string,
+    text: string,
+    opts?: { labels?: readonly string[]; asProfile?: string },
+  ): Promise<BoardTask> {
+    const clean = channel.replace(/^#/, "");
+    const args = ["tasks", "create", clean, text];
+    for (const label of opts?.labels ?? []) {
+      args.push("--label", label);
+    }
+    const data = await this.runJson(args, { asProfile: opts?.asProfile });
+    const task = normalizeBoardTask(data);
+    if (!task) {
+      throw new Error(`Created task in ${clean} returned unexpected JSON: ${JSON.stringify(data)}`);
+    }
+    return task;
+  }
+
   /**
    * Point lookup of one task via `vercel board read <id> --json`, whose `message.task` carries the
    * task state and claim (state is `unknown` when the message is not a task).

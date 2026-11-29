@@ -31,10 +31,7 @@ test("hard container kill persists dispatcher state and cleanly settles dead wor
   await swarm.waitForTaskState(id, "claimed", { timeoutMs: 30_000 });
   const persisted = await waitFor(
     () => swarm.readDispatcherState("worker-1"),
-    (state) => {
-      const active = state?.activeWorkers;
-      return Boolean(active && typeof active === "object" && id in active);
-    },
+    (state) => Boolean(state?.activeWorkers[id]),
     {
       timeoutMs: 20_000,
       intervalMs: 500,

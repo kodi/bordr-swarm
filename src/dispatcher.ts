@@ -28,7 +28,6 @@ import {
   loadSwarmConfig,
   resolveCurrentMachineName,
   resolveMachineRuntime,
-  type MachineConfig,
   type ProjectsConfig,
   type SwarmConfig,
 } from "./lib/config.ts";
@@ -62,7 +61,6 @@ import {
   findReviewVerdictReply,
   type GitChangeDetector,
 } from "./lib/review.ts";
-import { RexClient } from "./lib/rex.ts";
 import {
   formatTabLabel,
   renderWorkerPrompt,
@@ -80,8 +78,7 @@ import {
   type SnapshotRef,
   type WorkerRuntime,
 } from "./lib/runtime.ts";
-import { HerdrRuntime } from "./lib/runtimes/herdr-runtime.ts";
-import { RexRuntime } from "./lib/runtimes/rex-runtime.ts";
+import { createWorkerRuntime, HerdrRuntime } from "./lib/runtimes/index.ts";
 import { assertNever, createManagedSession, type SessionHandle } from "./lib/session-fsm.ts";
 import {
   getImplHandle,
@@ -158,15 +155,7 @@ function detectAvailableAgentKinds(swarm: SwarmConfig): Set<string> {
   return available;
 }
 
-export function createWorkerRuntime(
-  machineCfg: Pick<MachineConfig, "runtime" | "herdrTarget">,
-): WorkerRuntime {
-  const rt = resolveMachineRuntime(machineCfg);
-  if (rt.kind === "rex") {
-    return new RexRuntime(new RexClient({ binary: rt.binary }));
-  }
-  return new HerdrRuntime(new HerdrClient({ target: rt.target }));
-}
+export { createWorkerRuntime };
 
 export class SwarmDispatcher {
   readonly repoRoot: string;
