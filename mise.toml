@@ -16,14 +16,28 @@ NODE_NO_WARNINGS = "1"
 
 [tasks.init]
 description = "Interactive first-time setup wizard (generates minimal config/swarm.json and applies services)"
+usage = '''
+example "mise run init" header="Interactive first-time setup"
+example "mise run init -- --role worker --runtime rex --project ~/code/my-app --yes" header="Non-interactive worker setup"
+'''
 run = "node scripts/init.ts"
 
 [tasks.apply]
 description = "Role-aware idempotent setup for this machine (main, worker, or both)"
+usage = '''
+example "mise run apply" header="Apply services for this machine's role"
+example "mise run apply -- --dry-run" header="Preview service changes without applying"
+'''
 run = "node scripts/apply.ts"
 
 [tasks.stop]
 description = "Stop and remove swarm background services on this machine (pass --reset to also wipe local config/state)"
+usage = '''
+example "mise run stop" header="Stop all swarm background services"
+example "mise run stop -- --keep-lead" header="Stop services while keeping the Lead session open"
+example "mise run stop -- --reset" header="Stop services and wipe local config/state"
+example "mise run stop -- --dry-run" header="Preview what would be stopped"
+'''
 run = "node scripts/stop.ts"
 
 [tasks.doctor]
@@ -68,10 +82,20 @@ run = "node src/lead-watcher.ts"
 
 [tasks."apply:main"]
 description = "Idempotently configure the main machine (Board UI, Lead Watcher, Lead HQ, and Lead agent)"
+usage = '''
+example "mise run apply:main" header="Configure Board UI, Lead Watcher, and Lead"
+example "mise run apply:main -- --restart-lead" header="Re-apply and restart the Lead session"
+example "mise run apply:main -- --dry-run" header="Preview changes without modifying services"
+'''
 run = "node scripts/apply-main.ts"
 
 [tasks."apply:worker"]
 description = "Idempotently install/reload the Worker Dispatcher service (launchd on macOS, systemd on Linux)"
+usage = '''
+example "mise run apply:worker" header="Install or reload the Worker Dispatcher service"
+example "mise run apply:worker -- --dry-run" header="Preview changes without reloading"
+example "mise run apply:worker -- --unload" header="Stop and unload the Worker Dispatcher service"
+'''
 run = "node scripts/apply-worker.ts"
 
 [tasks.status]
@@ -80,22 +104,53 @@ run = "node scripts/status.ts"
 
 [tasks.logs]
 description = "Show recent logs for swarm services (pass lead-watcher, ui, or dispatcher; add -f to follow)"
-run = "node scripts/logs.ts"
+usage = '''
+arg "[service]" help="Service name (lead-watcher, ui, dispatcher; defaults to this machine's primary service)"
+flag "-f --follow" help="Follow log output"
+example "mise run logs" header="Show recent logs for this machine's primary service"
+example "mise run logs dispatcher -f" header="Follow Worker Dispatcher logs"
+example "mise run logs lead-watcher -f" header="Follow Lead Watcher logs"
+example "mise run logs ui" header="Show recent Board UI logs"
+'''
+run = '''
+node scripts/logs.ts \
+  ${usage_service:+"$usage_service"} \
+  ${usage_follow:+-f}
+'''
 
 [tasks.update]
 description = "Pull latest changes, update deps/tools if needed, reload this machine's services, and print status"
+usage = '''
+example "mise run update" header="Pull latest changes and reload modified services"
+example "mise run update -- --restart-lead" header="Also restart the Lead session"
+example "mise run update -- --skip-pull --dry-run" header="Preview service reload without git pull"
+'''
 run = "node scripts/update.ts"
 
 [tasks."ui:update"]
 description = "Upgrade @vercel/board & Vercel CLI via mise and restart the Board UI service (pass -- --restart-only to skip upgrade)"
+usage = '''
+example "mise run ui:update" header="Upgrade @vercel/board & Vercel CLI and restart Board UI"
+example "mise run ui:update -- --restart-only" header="Restart Board UI without upgrading packages"
+example "mise run ui:update -- --dry-run" header="Preview upgrade and restart commands"
+'''
 run = "node scripts/ui-update.ts"
 
 [tasks."project:add"]
 description = "Register a local repo on this worker machine and publish to #swarm/registry"
+usage = '''
+example "mise run project:add -- ~/code/my-app" header="Register a local repo with defaults"
+example "mise run project:add -- ~/code/my-app --worktree" header="Register with Git worktrees enabled for parallel tasks"
+example "mise run project:add -- ~/code/my-app --slug my-api --branch main" header="Override project slug and base branch"
+'''
 run = "node scripts/project.ts add"
 
 [tasks."project:rm"]
 description = "Remove a local repo from this worker machine and update #swarm/registry"
+usage = '''
+example "mise run project:rm -- my-app" header="Remove a registered project and update #swarm/registry"
+example "mise run project:rm -- my-app --no-publish" header="Remove locally without publishing to Board"
+'''
 run = "node scripts/project.ts rm"
 
 [tasks."project:ls"]
@@ -104,6 +159,13 @@ run = "node scripts/project.ts ls"
 
 [tasks.reviewer]
 description = "Show or configure worker-default and per-project code reviewer (agent, model, effort, max-rounds)"
+usage = '''
+example "mise run reviewer" header="Show current default and per-project reviewer config"
+example "mise run reviewer -- --agent codex --effort high --max-rounds 2" header="Set machine-wide default reviewer"
+example "mise run reviewer -- --project my-app --agent pi --model openai-codex/gpt-5.4" header="Override reviewer for one project"
+example "mise run reviewer -- --project notes-repo --off" header="Disable code review for one project"
+example "mise run reviewer -- --project my-app --inherit" header="Reset a project back to machine default"
+'''
 run = "node scripts/reviewer.ts"
 
 [tasks.agents]
@@ -115,6 +177,9 @@ flag "--json" help="Machine-readable JSON output (always includes every model)"
 flag "--static" help="Skip dynamic CLI discovery; show curated static lists only"
 flag "--all-models" help="Do not truncate model lists in text output"
 flag "--timeout <secs>" help="Per-CLI discovery timeout in seconds (default 20)"
+example "mise run agents" header="List all worker agents and available models"
+example "mise run agents pi" header="Inspect one agent profile"
+example "mise run agents --static --json" header="Fast JSON output using static model lists"
 '''
 run = '''
 node scripts/agents.ts \
@@ -140,16 +205,64 @@ run = "board inspect --port 4747 --no-open"
 
 [tasks.e2e]
 description = "Run Docker Compose end-to-end swarm tests (reuses warm stack via vitecompose)"
+usage = '''
+example "mise run e2e" header="Run the full E2E suite against the warm Docker Compose stack"
+'''
 run = "npm --prefix tests/e2e run e2e"
 
 [tasks."e2e:one"]
-description = "Run one Docker Compose E2E test by name filter (pass -t pattern)"
+description = "Run a subset of Docker Compose E2E tests by file path or test name filter"
 dir = "tests/e2e"
-run = "npx vitest run -t \"{{arg(name='pattern')}}\""
+usage = '''
+arg "[filter]" help="Test file path (e.g. tests/e2e/src/tests/durability.test.ts or durability) or test name regex"
+flag "-t --test-name <pattern>" help="Filter by test name regex (vitest -t); can be combined with a file path"
+example "mise run e2e:one tests/e2e/src/tests/durability.test.ts" header="Run one E2E test file"
+example "mise run e2e:one durability" header="Run one E2E test file by short name"
+example "mise run e2e:one 'orphan sweep'" header="Filter across all files by test name"
+example "mise run e2e:one tests/e2e/src/tests/durability.test.ts -t 'orphan sweep'" header="Run matching test(s) in one file"
+'''
+run = '''
+filter="${usage_filter:-}"
+test_name="${usage_test_name:-}"
+if [ -z "$filter" ] && [ -z "$test_name" ]; then
+  echo "Pass a test file path or test name pattern (run 'mise run e2e:one --help' for examples)." >&2
+  exit 1
+fi
+file=""
+if [ -n "$filter" ]; then
+  stripped="${filter#tests/e2e/}"
+  if [ -n "$test_name" ]; then
+    file="$stripped"
+  else
+    case "$stripped" in
+      *.test.ts) file="$stripped" ;;
+      *)
+        if [ -f "$stripped" ]; then
+          file="$stripped"
+        elif [ -f "src/tests/${stripped}.test.ts" ]; then
+          file="src/tests/${stripped}.test.ts"
+        else
+          test_name="$filter"
+        fi
+        ;;
+    esac
+  fi
+fi
+if [ -n "$file" ] && [ -n "$test_name" ]; then
+  exec npx vitest run "$file" -t "$test_name"
+elif [ -n "$file" ]; then
+  exec npx vitest run "$file"
+else
+  exec npx vitest run -t "$test_name"
+fi
+'''
 
 [tasks."e2e:fresh"]
 description = "Run Docker Compose E2E tests on a fresh stack (deleted afterward)"
 env = { SWARM_E2E_FRESH = "1", VITECOMPOSE_PROJECT = "bordr-swarm-e2e-fresh" }
+usage = '''
+example "mise run e2e:fresh" header="Run full E2E suite on a clean throwaway Docker Compose stack"
+'''
 run = "npm --prefix tests/e2e run e2e"
 
 [tasks."e2e:down"]

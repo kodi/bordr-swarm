@@ -1,8 +1,10 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, resolve } from "node:path";
+import { basename, dirname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { styleText } from "node:util";
+import { shouldUseColor } from "../src/lib/agent-catalog.ts";
 import { BoardClient } from "../src/lib/board.ts";
 import {
   BUILTIN_AGENT_KINDS,
@@ -26,6 +28,13 @@ function expandHome(inputPath: string): string {
   if (inputPath === "~") return homedir();
   if (inputPath.startsWith("~/")) return resolve(homedir(), inputPath.slice(2));
   return resolve(inputPath);
+}
+
+function displayPath(inputPath: string): string {
+  const home = homedir();
+  if (inputPath === home) return "~";
+  const prefix = home.endsWith(sep) ? home : `${home}${sep}`;
+  return inputPath.startsWith(prefix) ? `~${sep}${inputPath.slice(prefix.length)}` : inputPath;
 }
 
 function detectGitBaseBranch(repoPath: string): string {
@@ -112,7 +121,7 @@ async function main(): Promise<void> {
 
   if (subcommand === "ls" || subcommand === "list") {
     if (!existsSync(projectsPath)) {
-      console.log(`No local ${projectsPath} found on ${machineName}.`);
+      console.log(`No local ${displayPath(projectsPath)} found on ${machineName}.`);
       return;
     }
     const projects = loadProjectsConfig(repoRoot, projectsPath);
@@ -123,23 +132,51 @@ async function main(): Promise<void> {
       console.log(`No projects configured for machine "${machineName}".`);
       return;
     }
-    console.log(`Projects configured on "${machineName}":`);
+    const color = shouldUseColor(process.env, process.stdout.isTTY);
+    const paint = (format: Parameters<typeof styleText>[0], text: string): string =>
+      color ? styleText(format, text, { validateStream: false }) : text;
+    const columns = process.stdout.columns || Infinity;
+    const row = (
+      label: string,
+      value: string,
+      format?: Parameters<typeof styleText>[0],
+    ): string => {
+      const key = `${label}:`;
+      const padded = key.padEnd(10);
+      const text = format ? paint(format, value) : value;
+      // Give long values their own line; let the terminal soft-wrap without splitting paths.
+      return padded.length + value.length + 2 > columns
+        ? `  ${paint("dim", key)}\n  ${text}`
+        : `  ${paint("dim", padded)}${text}`;
+    };
+
+    console.log(
+      `${paint("bold", `Projects on ${machineName}`)} ${paint("dim", `(${entries.length})`)}`,
+    );
     for (const [slug, proj] of entries) {
-      let revText = "reviewer=off";
+      const localPath = proj.paths[machineName]!;
+      const repo = proj.repo ?? detectGitHubRepo(localPath);
+      const lines = [
+        "",
+        paint(["bold", "cyan"], slug),
+        row("Path", displayPath(localPath)),
+        row("Base", proj.baseBranch),
+      ];
+      if (repo) lines.push(row("Repo", repo));
       try {
         const rev = resolveReviewerConfig(swarm.workerDefaults, proj);
         if (rev.enabled && rev.runtime) {
-          revText = rev.runtime.model
-            ? `reviewer=${rev.runtime.profileName}(${rev.runtime.model})`
-            : `reviewer=${rev.runtime.profileName}`;
+          const { profileName, model } = rev.runtime;
+          lines.push(row("Reviewer", model ? `${profileName} (${model})` : profileName));
+        } else {
+          lines.push(row("Reviewer", "off", "dim"));
         }
       } catch (err) {
-        revText = `reviewer=INVALID(${err instanceof Error ? err.message : String(err)})`;
+        lines.push(
+          row("Reviewer", `Invalid: ${err instanceof Error ? err.message : String(err)}`, "red"),
+        );
       }
-      const localPath = proj.paths[machineName]!;
-      const repo = proj.repo ?? detectGitHubRepo(localPath);
-      const repoText = repo ? `, repo=${repo}` : "";
-      console.log(`  - ${slug} -> ${localPath} (base=${proj.baseBranch}${repoText}, ${revText})`);
+      console.log(lines.join("\n"));
     }
     return;
   }
@@ -192,7 +229,7 @@ async function main(): Promise<void> {
 
     const fullPath = expandHome(rawPath);
     if (!existsSync(fullPath) || !statSync(fullPath).isDirectory()) {
-      throw new Error(`Directory does not exist: ${fullPath}`);
+      throw new Error(`Directory does not exist: ${displayPath(fullPath)}`);
     }
 
     const slug = (customSlug || basename(fullPath)).replace(/[^a-zA-Z0-9._-]/g, "-");
@@ -249,7 +286,7 @@ async function main(): Promise<void> {
         ? `, reviewer=${resolvedRev.runtime.profileName}${resolvedRev.runtime.model ? `(${resolvedRev.runtime.model})` : ""}`
         : "";
     console.log(
-      `[project:add] Registered "${slug}" -> ${fullPath} (machine=${machineName}, base=${cfg.projects[slug]!.baseBranch}${repoSummary}${revSummary})`,
+      `[project:add] Registered "${slug}" -> ${displayPath(fullPath)} (machine=${machineName}, base=${cfg.projects[slug]!.baseBranch}${repoSummary}${revSummary})`,
     );
 
     if (!noPublish) {
