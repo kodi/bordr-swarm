@@ -133,9 +133,10 @@ test("Rex worker runs review round, survives dispatcher restart mid-review, and 
   compose,
   swarm,
 }) => {
+  const gate = "/tmp/e2e-gate-rex-review";
   const { id } = await swarm.createTask(
     "projects/reviewed-app",
-    "Rex reviewed change [commit:rex-reviewed.txt] [review-ready] [review-sleep:7000]",
+    `Rex reviewed change [commit:rex-reviewed.txt] [review-ready] [review-wait-file:${gate}]`,
     { labels: ["runtime=rex"] },
   );
 
@@ -148,7 +149,7 @@ test("Rex worker runs review round, survives dispatcher restart mid-review, and 
         | undefined;
       return active?.[id]?.phase?.kind === "reviewing";
     },
-    { timeoutMs: 45_000, intervalMs: 500, describe: "worker-3 entering reviewing phase" },
+    { timeoutMs: 45_000, intervalMs: 200, describe: "worker-3 entering reviewing phase" },
   );
 
   const tabsInReview = await waitFor(
@@ -156,7 +157,7 @@ test("Rex worker runs review round, survives dispatcher restart mid-review, and 
     (tabs) =>
       tabs.some((t) => t.label.includes("[IN-REVIEW r1]") && t.label.includes(sid)) &&
       tabs.some((t) => t.label.includes(`review-${sid}`)),
-    { timeoutMs: 20_000, intervalMs: 400, describe: "Rex impl and reviewer windows open" },
+    { timeoutMs: 20_000, intervalMs: 200, describe: "Rex impl and reviewer windows open" },
   );
   const implWin = tabsInReview.find((t) => t.label.includes("[IN-REVIEW r1]"))!;
   const reviewWin = tabsInReview.find((t) => t.label.includes(`review-${sid}`))!;
@@ -165,8 +166,10 @@ test("Rex worker runs review round, survives dispatcher restart mid-review, and 
   await waitFor(
     () => swarm.readDispatcherLog("worker-3"),
     (log) => log.includes("Restored 1 active and 0 parked task(s)"),
-    { timeoutMs: 20_000, intervalMs: 300, describe: "worker-3 restoring active reviewing task" },
+    { timeoutMs: 20_000, intervalMs: 200, describe: "worker-3 restoring active reviewing task" },
   );
+
+  await swarm.releaseGate("worker-3", gate);
 
   const completed = await swarm.waitForTaskState(id, "completed", { timeoutMs: 60_000 });
   expect(completed.replies.some((r) => r.text.includes("STATUS: READY_FOR_REVIEW"))).toBe(true);

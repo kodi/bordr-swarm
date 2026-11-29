@@ -1,7 +1,6 @@
 import { resolve } from "node:path";
-import { test as composeTest } from "vitecompose";
+import { injectStack, test as composeTest } from "vitecompose";
 import { runChecked, waitFor, type ComposeClient } from "vitecompose/core";
-import { inject } from "vitest";
 import type { SwarmE2eConfig } from "../../compose.setup.ts";
 
 export type WorkerName = "worker-1" | "worker-2" | "worker-3";
@@ -50,6 +49,7 @@ export type SwarmFixture = {
   stopDispatcher: (worker: WorkerName, opts?: { kill?: boolean }) => Promise<void>;
   startDispatcher: (worker: WorkerName) => Promise<void>;
   restartDispatcher: (worker: WorkerName, opts?: { kill?: boolean }) => Promise<void>;
+  releaseGate: (worker: WorkerName, gatePath: string) => Promise<void>;
 };
 
 const VB_BIN = resolve(import.meta.dirname, "../../node_modules/.bin/vb");
@@ -94,61 +94,47 @@ function parseTaskSnapshot(raw: Record<string, unknown>): E2eTaskSnapshot {
   };
 }
 
-function resetRepoCmd(repoPath: string): string {
-  return [
-    `if [ -d ${repoPath}/.git ]; then`,
-    `cd ${repoPath}`,
-    "&& git checkout --force main >/dev/null 2>&1 || true",
-    '&& git reset --hard "$(git rev-list --max-parents=0 HEAD | tail -n 1)" >/dev/null 2>&1 || true',
-    "&& git clean -fd >/dev/null 2>&1 || true;",
-    "fi",
-  ].join(" ");
+async function execWorkerChecked(
+  compose: ComposeClient,
+  worker: WorkerName,
+  args: readonly string[],
+): Promise<void> {
+  const res = await compose.exec(worker, args);
+  if (res.status !== 0) {
+    throw new Error(
+      `${args.join(" ")} failed on ${worker}: stdout=${res.stdout} stderr=${res.stderr}`,
+    );
+  }
 }
 
 async function resetSwarmEnvironment(
   compose: ComposeClient,
   config: SwarmE2eConfig,
 ): Promise<void> {
-  // Wipe in-memory Board state.
+  // 1. Stop dispatchers, close any open Herdr/Rex tabs, wipe state/logs/gates, and reset scratch
+  //    repos in parallel across all workers — avoiding full Docker container restarts per test.
+  await Promise.all(
+    ALL_WORKERS.map((worker) =>
+      execWorkerChecked(compose, worker, ["dispatcher-ctl", "reset", "--no-start"]),
+    ),
+  );
+
+  // 2. Wipe in-memory Board state while no dispatcher is polling or publishing.
   const res = await fetch(`${config.boardOrigin}/__test/reset`, { method: "POST" });
   if (!res.ok) {
     throw new Error(`Failed to reset board server: HTTP ${res.status}`);
   }
 
-  // Clear persisted dispatcher state, Herdr/Rex sessions, logs, and scratch repos on all workers,
-  // then restart them cleanly.
-  for (const worker of ALL_WORKERS) {
-    const isRex = REX_WORKERS.has(worker);
-    await compose.exec(worker, [
-      "sh",
-      "-c",
-      [
-        `rm -f /var/lib/swarm/dispatcher-${worker}.json /var/lib/swarm/dispatcher-${worker}.json.*`,
-        "rm -f /tmp/dispatcher.log /tmp/dispatcher.pid",
-        "rm -rf /var/lib/swarm/repos/.swarm-worktrees",
-        ...(isRex
-          ? ["touch /var/lib/swarm/.reset-rex"]
-          : [
-              "touch /var/lib/swarm/.reset-herdr",
-              "rm -rf /root/.config/herdr/session.json /root/.config/herdr/session-snapshots",
-            ]),
-        resetRepoCmd("/var/lib/swarm/repos/demo-app"),
-        resetRepoCmd("/var/lib/swarm/repos/reviewed-app"),
-        resetRepoCmd("/var/lib/swarm/repos/worktree-app"),
-        "if [ -d /var/lib/swarm/repos/worktree-app/.git ]; then git -C /var/lib/swarm/repos/worktree-app worktree prune >/dev/null 2>&1 || true; fi",
-      ].join("; "),
-    ]);
-  }
-  await compose.restart([...ALL_WORKERS]);
+  // 3. Start all dispatchers freshly against the clean Board.
   await Promise.all(
-    ALL_WORKERS.map((worker) => compose.waitForHealthy(worker, { timeoutMs: 30_000 })),
+    ALL_WORKERS.map((worker) => execWorkerChecked(compose, worker, ["dispatcher-ctl", "start"])),
   );
 }
 
 export const test = composeTest.extend(
   "swarm",
   async ({ compose, fileCompose, evidence, signal }) => {
-    const config = inject("swarmE2e");
+    const config = injectStack("swarmE2e");
     evidence.markSensitive(config.boardToken);
     evidence.watchServices({
       services: ["board", "worker-1", "worker-2", "worker-3"],
@@ -240,7 +226,7 @@ export const test = composeTest.extend(
           },
           {
             timeoutMs: opts?.timeoutMs ?? 60_000,
-            intervalMs: 750,
+            intervalMs: 250,
             signal,
             describe: `task ${taskId} to reach state [${[...allowed].join(", ")}]`,
             summarize: (task) => ({
@@ -344,6 +330,9 @@ export const test = composeTest.extend(
       },
       restartDispatcher: async (worker, opts) => {
         await runDispatcherCtl(worker, opts?.kill ? ["restart", "--kill"] : ["restart"]);
+      },
+      releaseGate: async (worker, gatePath) => {
+        await execWorkerChecked(compose, worker, ["touch", gatePath]);
       },
     };
 

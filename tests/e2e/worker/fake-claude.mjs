@@ -10,15 +10,17 @@
  *
  * Supported task directives:
  *   [sleep:<ms>]                  Wait `<ms>` milliseconds before completing (for crash/restart tests).
+ *   [wait-file:<path>]            Wait until `<path>` exists before completing (deterministic gate).
  *   [commit:<filename>]           Create `<filename>` in the repo checkout and git commit it.
  *   [block:<reason>]              Block the task (`tasks block`) with `<reason>` and stay open.
  *   [fail-exit]                   Exit non-zero without completing (tests unexpected exit handling).
  *   [review-ready]                Reply with `STATUS: READY_FOR_REVIEW` instead of completing.
  *   [review-sleep:<ms>]           When running as reviewer (`BOARD_PROFILE=reviewer-*`), sleep `<ms>` before verdict.
+ *   [review-wait-file:<path>]     When running as reviewer, wait until `<path>` exists before verdict.
  *   [review-verdict:<VERDICT>]    Reviewer verdict (`APPROVE` or `REQUEST_CHANGES`, defaults to `APPROVE`).
  */
 import { execFileSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -98,7 +100,7 @@ function normalizePrompt(raw) {
     .trim();
 }
 
-function readPromptFromStdin(idleMs = 600) {
+function readPromptFromStdin(idleMs = 150) {
   return new Promise((resolve) => {
     if (process.stdin.isTTY) {
       process.stdin.setRawMode(true);
@@ -138,6 +140,16 @@ function extractTaskId(prompt) {
   return match ? (match[1] ?? match[0]) : null;
 }
 
+async function waitForFile(filePath, timeoutMs = 60_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!existsSync(filePath)) {
+    if (Date.now() >= deadline) {
+      throw new Error(`fake-claude: timed out waiting for gate file ${filePath}`);
+    }
+    await delay(50);
+  }
+}
+
 async function handleTurn(prompt) {
   await reportAgentState("working");
   process.stdout.write("\x1b]0;⠂ Working\x07\n");
@@ -164,6 +176,10 @@ async function handleTurn(prompt) {
   const isReviewer = boardProfile.startsWith("reviewer-");
 
   if (isReviewer) {
+    const reviewWaitMatch = taskText.match(/\[review-wait-file:([^\]]+)\]/);
+    if (reviewWaitMatch) {
+      await waitForFile(reviewWaitMatch[1].trim());
+    }
     const reviewSleepMatch = taskText.match(/\[review-sleep:(\d+)\]/);
     if (reviewSleepMatch) {
       await delay(Number.parseInt(reviewSleepMatch[1], 10));
@@ -183,6 +199,11 @@ async function handleTurn(prompt) {
       "\x1b]0;✳ Claude Code\x07\n──────────────────────────────────────────────────────\n❯ \n──────────────────────────────────────────────────────\n",
     );
     return;
+  }
+
+  const waitMatch = taskText.match(/\[wait-file:([^\]]+)\]/);
+  if (waitMatch) {
+    await waitForFile(waitMatch[1].trim());
   }
 
   const sleepMatch = taskText.match(/\[sleep:(\d+)\]/);

@@ -23,7 +23,7 @@ test("hard container kill persists dispatcher state and cleanly settles dead wor
 }) => {
   const { id } = await swarm.createTask(
     "projects/demo-app",
-    "Long task interrupted by hard crash [sleep:15000]",
+    "Long task interrupted by hard crash [wait-file:/tmp/e2e-gate-crash]",
     { labels: ["machine=worker-1"] },
   );
 

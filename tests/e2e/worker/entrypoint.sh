@@ -63,6 +63,7 @@ cat > "${CONFIG_DIR}/swarm.json" <<EOF
   }
 }
 EOF
+cp "${CONFIG_DIR}/swarm.json" "${CONFIG_DIR}/swarm.json.default"
 
 cat > "${CONFIG_DIR}/projects.json" <<EOF
 {

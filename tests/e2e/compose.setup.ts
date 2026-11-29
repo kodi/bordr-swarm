@@ -17,6 +17,7 @@ export default defineComposeGlobalSetup({
     name: "bordr-swarm-e2e",
     composeFile: "./docker-compose.yaml",
     reuse: process.env.SWARM_E2E_FRESH !== "1",
+    pool: 3,
   },
   environment: {
     rootDir: "../..",

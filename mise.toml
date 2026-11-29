@@ -258,9 +258,9 @@ if [ -n "$filter" ]; then
   fi
 fi
 if [ -n "$file" ] && [ -n "$test_name" ]; then
-  exec npx --no-install vitest run "$file" -t "$test_name"
+  exec npx --no-install vitest run --maxWorkers=1 "$file" -t "$test_name"
 elif [ -n "$file" ]; then
-  exec npx --no-install vitest run "$file"
+  exec npx --no-install vitest run --maxWorkers=1 "$file"
 else
   exec npx --no-install vitest run -t "$test_name"
 fi
@@ -276,5 +276,9 @@ example "mise run e2e:fresh" header="Run full E2E suite on a clean throwaway Doc
 run = "npm --prefix tests/e2e run e2e"
 
 [tasks."e2e:down"]
-description = "Tear down the kept Docker Compose E2E stack and volumes"
-run = "docker compose -p bordr-swarm-e2e down -v --remove-orphans"
+description = "Tear down the kept Docker Compose E2E stack(s) and volumes"
+run = '''
+for project in $(docker compose ls --all --format json | node -e 'const s=JSON.parse(require("fs").readFileSync(0,"utf8")||"[]"); for (const p of s) if (/^bordr-swarm-e2e(-w\d+)?$/.test(p.Name||"")) console.log(p.Name);'); do
+  docker compose -p "$project" down -v --remove-orphans
+done
+'''
