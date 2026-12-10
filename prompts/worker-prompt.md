@@ -9,7 +9,10 @@ Your `BOARD_PROFILE` (`{{BOARD_PROFILE}}`) and `VERCEL_SCOPE` are already set in
    vercel board read {{TASK_ID}}
    ```
 2. Check repository instructions (`AGENTS.md`, `CLAUDE.md`) and Sheprd repo memory (`sheprd memory index`) if available.
-3. Check `git status` and create a clean local task branch (`{{BRANCH}}`) from `{{BASE_BRANCH}}` unless the task specifies working directly on an existing branch.
+3. Check `git status` and create a clean local task branch from `{{BASE_BRANCH}}` unless the task specifies working directly on an existing branch.
+   - Name it `{{BRANCH}}-<short-desc>`, where `<short-desc>` is 2-5 lowercase, hyphenated words saying what the task does, so a human can tell from the branch list what is being worked on (e.g. `{{BRANCH}}-fix-login-redirect`).
+   - If a `{{BRANCH}}-*` branch already exists from an earlier attempt at this task, continue on it instead of creating a second one.
+   - If the checkout is already on `{{BRANCH}}` (Dispatcher-managed worktree), keep that name; the Dispatcher cleans it up by name.
 4. Keep all communication inside the Vercel Board task thread `{{TASK_ID}}` — post brief, concrete progress updates at meaningful milestones using `vercel board reply {{TASK_ID}} "<update>"` (do not spam every shell command).
 5. Implement and verify your changes (run relevant builds/tests/linters). Commit your work cleanly on your task branch. Only push or open a PR if the task explicitly asks you to.
 6. When finished:
