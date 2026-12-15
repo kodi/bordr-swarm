@@ -708,6 +708,185 @@ export async function applyTaskStepOutcome(
   }
 }
 
+function formatBlockedLabelForRole(
+  task: ActiveTask,
+  role: "impl" | "reviewer",
+  handle: SessionHandle,
+): string {
+  if (role === "reviewer" && task.phase.kind === "reviewing") {
+    return formatReviewTabLabel(
+      task.ctx.taskId,
+      handle.runtime.profileName,
+      task.phase.round,
+      "BLOCKED",
+    );
+  }
+  return formatTabLabel(task.ctx.taskId, handle.runtime.profileName, "BLOCKED");
+}
+
+async function executeReclaimAndUnpark(
+  deps: EffectExecutorDeps,
+  parked: ParkedTab,
+  outcome: Extract<ParkedTabStepOutcome, { status: "reclaim_and_unpark" }>,
+  nowMs: number,
+): Promise<void> {
+  const { ctx } = parked.task;
+  const ui = deps.runtime.uiName;
+
+  // Claim FIRST: if another host took the ready task or Board rejects the claim,
+  // leave the tab parked and never wake a second worker.
+  try {
+    await deps.board.claimTaskById(ctx.taskId, {
+      asProfile: ctx.boardProfile,
+      lease: deps.swarm.board.leaseDuration,
+    });
+  } catch (err) {
+    deps.log(
+      "WARN",
+      `Could not re-claim unblocked parked task #${ctx.taskId} as ${ctx.boardProfile} (${err instanceof Error ? err.message : String(err)}); keeping tab ${parked.tabId} parked.`,
+    );
+    return;
+  }
+
+  // Mark all replies posted before unblock as seen so old READY_FOR_REVIEW / VERDICT lines
+  // cannot fire immediately on the next tick before the resumed agent runs.
+  const phaseSeenReplyIds = new Set(outcome.restored.phaseSeenReplyIds);
+  if (ctx.reviewConfig.enabled) {
+    const thread = await deps.board.readThread(ctx.taskId).catch((err) => {
+      deps.log(
+        "WARN",
+        `Could not read thread #${ctx.taskId} while unparking (${err instanceof Error ? err.message : String(err)}); keeping previously seen reply IDs.`,
+      );
+      return null;
+    });
+    if (thread) {
+      for (const reply of thread.replies) phaseSeenReplyIds.add(reply.id);
+    }
+  }
+
+  const restoredTask: ActiveTask = {
+    ...outcome.restored,
+    phaseSeenReplyIds,
+  };
+  deps.parkedTabs.delete(parked.taskId);
+  deps.activeWorkers.set(parked.taskId, restoredTask);
+
+  const targetRef = handleToRef(deps.runtime, ctx.workspaceId, outcome.targetHandle);
+  await safeRenameTab(deps.runtime, targetRef, outcome.normalLabel, deps.log);
+
+  switch (outcome.resumeMode) {
+    case "prompt_live": {
+      try {
+        await deps.runtime.prompt(targetRef, outcome.resumePrompt);
+        deps.log(
+          "INFO",
+          `Unblocked parked task #${ctx.taskId}: re-claimed as ${ctx.boardProfile}, unparked tab ${parked.tabId}, and woke ${outcome.targetHandle.agentName}.`,
+        );
+      } catch (err) {
+        deps.log(
+          "WARN",
+          `Re-claimed unblocked task #${ctx.taskId} but could not prompt ${outcome.targetHandle.agentName} yet (${err instanceof Error ? err.message : String(err)}); queuing prompt delivery.`,
+        );
+        updateSessionOnActiveTask(deps, ctx.taskId, outcome.role, {
+          handle: outcome.targetHandle,
+          lifecycle: {
+            kind: "awaiting_prompt",
+            promptText: outcome.resumePrompt,
+            sinceMs: nowMs,
+            uiBlockedNotified: false,
+          },
+        });
+      }
+      return;
+    }
+
+    case "await_ready": {
+      deps.log(
+        "INFO",
+        `Unblocked parked task #${ctx.taskId}: re-claimed as ${ctx.boardProfile} and unparked tab ${parked.tabId}; awaiting ready state before prompting ${outcome.targetHandle.agentName}.`,
+      );
+      return;
+    }
+
+    case "restart_in_pane": {
+      try {
+        const restart = await deps.runtime.restartInPane({
+          ref: targetRef,
+          cwd: ctx.worktreePath ?? ctx.repoPath,
+          label: outcome.normalLabel,
+          env: buildBoardEnv(deps.swarm, outcome.targetHandle.boardProfile),
+          agent: {
+            name: outcome.targetHandle.agentName,
+            kind: outcome.targetHandle.runtime.kind,
+            args: outcome.targetHandle.runtime.cliArgs,
+          },
+          timeoutMs: 60_000,
+        });
+
+        const restartedHandle: SessionHandle = {
+          ...outcome.targetHandle,
+          tabId: restart.ref.tabId,
+          paneId: restart.ref.paneId,
+          startedAtMs: nowMs,
+        };
+        const restartedSession = createManagedSession(restartedHandle, {
+          promptText: outcome.resumePrompt,
+          blockedOnStartup: restart.blockedOnStartup,
+          promptNow: restart.promptNow,
+        });
+        updateSessionOnActiveTask(deps, ctx.taskId, outcome.role, restartedSession);
+
+        if (restart.blockedOnStartup) {
+          const blockedLabel = formatBlockedLabelForRole(
+            restoredTask,
+            outcome.role,
+            restartedHandle,
+          );
+          await safeRenameTab(deps.runtime, restart.ref, blockedLabel, deps.log);
+          await deps.board
+            .reply(
+              ctx.taskId,
+              `${outcome.role === "reviewer" ? "Reviewer" : "Worker"} (${restartedHandle.runtime.profileName}) paused on startup prompt while resuming unblocked task in ${ui} on \`${deps.machineName}\`.`,
+              { asProfile: restartedHandle.boardProfile },
+            )
+            .catch(() => {});
+        } else if (restart.promptNow) {
+          await deps.runtime.prompt(restart.ref, outcome.resumePrompt);
+        }
+        deps.log(
+          "INFO",
+          `Unblocked parked task #${ctx.taskId}: re-claimed as ${ctx.boardProfile} and restarted ${restartedHandle.agentName} in ${restart.ref.tabId}.`,
+        );
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        deps.log(
+          "ERROR",
+          `Failed to restart ${outcome.targetHandle.agentName} for unblocked task #${ctx.taskId}: ${detail}`,
+        );
+        await deps.board
+          .blockTask(
+            ctx.taskId,
+            `Failed to restart ${outcome.targetHandle.agentName} after unblock: ${detail.slice(0, 300)}`,
+            { asProfile: ctx.boardProfile, kind: "needs_input" },
+          )
+          .catch(() => {});
+        await safeRenameTab(
+          deps.runtime,
+          targetRef,
+          formatBlockedLabelForRole(restoredTask, outcome.role, outcome.targetHandle),
+          deps.log,
+        );
+        parkTaskTab(deps, restoredTask, parked.tabId, "blocked", nowMs);
+        deps.activeWorkers.delete(ctx.taskId);
+      }
+      return;
+    }
+
+    default:
+      assertNever(outcome.resumeMode);
+  }
+}
+
 /**
  * Applies the pure parked-tab FSM transition to parkedTabs/activeWorkers and runs emitted effects.
  */
@@ -727,6 +906,9 @@ export async function applyParkedTabOutcome(
         "INFO",
         `Parked tab ${parked.tabId} for task #${parked.taskId} resumed as claimed; restoring to active workers.`,
       );
+      break;
+    case "reclaim_and_unpark":
+      await executeReclaimAndUnpark(deps, parked, outcome, nowMs);
       break;
     case "remove":
       deps.parkedTabs.delete(parked.taskId);

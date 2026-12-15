@@ -579,6 +579,133 @@ describe("stepParkedTab (parked [BLOCKED]/[FAILED] reconciliation)", () => {
     assert.ok(outcome.effects.some((e) => e.type === "close_tab" && e.tabId === "w1:t2"));
     assert.ok(outcome.effects.some((e) => e.type === "cleanup_workspace" && e.tabId === "w1:t1"));
   });
+
+  it("reclaims and unparks a blocked tab when Board unblock returns the task to ready", () => {
+    const parked = makeParkedTab();
+    const outcome = stepParkedTab(parked, {
+      boardState: "ready",
+      parkedTabExists: true,
+      implTabExists: true,
+      reviewerTabExists: false,
+      parkedAgentAlive: true,
+      parkedAgentStatus: "idle",
+      hasWorkerSlot: true,
+      matchesThisMachine: true,
+      nowMs: 45_000,
+    });
+    assert.equal(outcome.status, "reclaim_and_unpark");
+    if (outcome.status !== "reclaim_and_unpark") return;
+    assert.equal(outcome.role, "impl");
+    assert.equal(outcome.resumeMode, "prompt_live");
+    assert.equal(outcome.normalLabel, "task-1 (claude)");
+    assert.equal(outcome.restored.phase.kind, "implementing");
+    assert.equal(outcome.restored.lastLeaseRenewMs, 45_000);
+    assert.match(outcome.resumePrompt, /vercel board read 1/);
+  });
+
+  it("restores impl tab parked after review round cap as implementing when unblocked to ready", () => {
+    const implHandle = makeHandle();
+    const revHandle = makeHandle({
+      boardProfile: "reviewer-host-1",
+      runtime: codexRuntime,
+      tabId: "w1:t2",
+      paneId: "w1:p2",
+      agentName: "r2-1",
+    });
+    const revTask = makeTask({
+      kind: "reviewing",
+      round: 2,
+      impl: implHandle,
+      reviewer: createManagedSession(revHandle, { promptText: "Review", blockedOnStartup: false }),
+    });
+    // Review cap parks the implementer tab (w1:t1), not the closed reviewer tab (w1:t2).
+    const parked = makeParkedTab({ task: revTask, tabId: "w1:t1" });
+
+    const outcome = stepParkedTab(parked, {
+      boardState: "ready",
+      parkedTabExists: true,
+      implTabExists: true,
+      reviewerTabExists: false,
+      parkedAgentAlive: true,
+      parkedAgentStatus: "idle",
+      nowMs: 60_000,
+    });
+    assert.equal(outcome.status, "reclaim_and_unpark");
+    if (outcome.status !== "reclaim_and_unpark") return;
+    assert.equal(outcome.role, "impl");
+    assert.equal(outcome.targetHandle.tabId, "w1:t1");
+    assert.equal(outcome.restored.phase.kind, "implementing");
+    assert.equal(outcome.normalLabel, "task-1 (claude)");
+    assert.equal(outcome.resumeMode, "prompt_live");
+  });
+
+  it("picks restart_in_pane for dead agent and await_ready for UI-blocked agent when unblocked to ready", () => {
+    const deadOutcome = stepParkedTab(makeParkedTab(), {
+      boardState: "ready",
+      parkedTabExists: true,
+      implTabExists: true,
+      reviewerTabExists: false,
+      parkedAgentAlive: false,
+      parkedAgentStatus: null,
+      nowMs: 50_000,
+    });
+    assert.equal(deadOutcome.status, "reclaim_and_unpark");
+    if (deadOutcome.status === "reclaim_and_unpark") {
+      assert.equal(deadOutcome.resumeMode, "restart_in_pane");
+    }
+
+    const uiBlockedOutcome = stepParkedTab(makeParkedTab(), {
+      boardState: "ready",
+      parkedTabExists: true,
+      implTabExists: true,
+      reviewerTabExists: false,
+      parkedAgentAlive: true,
+      parkedAgentStatus: "blocked",
+      nowMs: 50_000,
+    });
+    assert.equal(uiBlockedOutcome.status, "reclaim_and_unpark");
+    if (uiBlockedOutcome.status === "reclaim_and_unpark") {
+      assert.equal(uiBlockedOutcome.resumeMode, "await_ready");
+      assert.equal(uiBlockedOutcome.restored.phase.kind, "implementing");
+      if (uiBlockedOutcome.restored.phase.kind === "implementing") {
+        assert.equal(uiBlockedOutcome.restored.phase.impl.lifecycle.kind, "awaiting_prompt");
+      }
+    }
+  });
+
+  it("keeps tab parked on ready when failed, no worker slot, or machine labels no longer match", () => {
+    const failed = stepParkedTab(makeParkedTab({ reason: "failed" }), {
+      boardState: "ready",
+      parkedTabExists: true,
+      implTabExists: true,
+      reviewerTabExists: false,
+      parkedAgentAlive: true,
+      nowMs: 50_000,
+    });
+    assert.equal(failed.status, "keep");
+
+    const noSlot = stepParkedTab(makeParkedTab(), {
+      boardState: "ready",
+      parkedTabExists: true,
+      implTabExists: true,
+      reviewerTabExists: false,
+      parkedAgentAlive: true,
+      hasWorkerSlot: false,
+      nowMs: 50_000,
+    });
+    assert.equal(noSlot.status, "keep");
+
+    const wrongMachine = stepParkedTab(makeParkedTab(), {
+      boardState: "ready",
+      parkedTabExists: true,
+      implTabExists: true,
+      reviewerTabExists: false,
+      parkedAgentAlive: true,
+      matchesThisMachine: false,
+      nowMs: 50_000,
+    });
+    assert.equal(wrongMachine.status, "keep");
+  });
 });
 
 describe("stepTask claim continuity (lease lapsed / claim lost)", () => {

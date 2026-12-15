@@ -8,6 +8,7 @@ import {
   stepSession,
   type ManagedSession,
   type SessionHandle,
+  type SessionLifecycle,
   type SessionStepResult,
 } from "./session-fsm.ts";
 
@@ -172,12 +173,30 @@ export interface ParkedTabObservation {
   implTabExists: boolean;
   reviewerTabExists: boolean;
   parkedAgentAlive: boolean;
+  /** Current status of the agent in the parked tab, if alive. */
+  parkedAgentStatus?: AgentStatus | null;
+  /** Whether the machine currently has a free worker slot to re-claim a ready task (defaults to true). */
+  hasWorkerSlot?: boolean;
+  /** Whether the task's current routing labels still match this machine (defaults to true). */
+  matchesThisMachine?: boolean;
   nowMs: number;
 }
+
+export type ParkedResumeMode = "prompt_live" | "await_ready" | "restart_in_pane";
 
 export type ParkedTabStepOutcome =
   | { status: "keep"; effects: TaskEffect[] }
   | { status: "unpark"; restored: ActiveTask; effects: TaskEffect[] }
+  | {
+      status: "reclaim_and_unpark";
+      restored: ActiveTask;
+      role: "impl" | "reviewer";
+      targetHandle: SessionHandle;
+      normalLabel: string;
+      resumeMode: ParkedResumeMode;
+      resumePrompt: string;
+      effects: TaskEffect[];
+    }
   | { status: "remove"; reason: "tab_closed" | "board_terminal"; effects: TaskEffect[] };
 
 export function getImplHandle(phase: TaskPhase): SessionHandle {
@@ -743,12 +762,109 @@ export function stepTask(task: ActiveTask, obs: TaskObservation): TaskStepOutcom
   }
 }
 
+export function buildUnblockedResumePrompt(ctx: TaskContext, role: "impl" | "reviewer"): string {
+  if (role === "reviewer") {
+    return [
+      `Task \`${ctx.taskId}\` has been unblocked on Vercel Board and re-claimed.`,
+      "",
+      "1. Read the latest replies on the Board thread:",
+      `   \`vercel board read ${ctx.taskId}\``,
+      `2. Continue your review and post your verdict reply to thread \`${ctx.taskId}\` ending with either \`VERDICT: APPROVE\` or \`VERDICT: REQUEST_CHANGES\`.`,
+    ].join("\n");
+  }
+  const completionStep = ctx.reviewConfig.enabled
+    ? [
+        `3. When finished, post your summary reply to thread \`${ctx.taskId}\`:`,
+        `   - If the latest thread instructions explicitly tell you to complete the task directly, run \`vercel board tasks complete ${ctx.taskId} "<summary>"\`.`,
+        `   - Otherwise, end your summary reply with \`STATUS: READY_FOR_REVIEW\` so the automated reviewer can inspect your changes (do NOT call \`vercel board tasks complete\`).`,
+      ].join("\n")
+    : `3. When finished, post your summary reply to thread \`${ctx.taskId}\` and run \`vercel board tasks complete ${ctx.taskId} "<summary>"\`.`;
+
+  return [
+    `Task \`${ctx.taskId}\` has been unblocked on Vercel Board and re-claimed by \`${ctx.boardProfile}\`.`,
+    "",
+    "1. Read the latest replies on the Board thread for new instructions or decisions:",
+    `   \`vercel board read ${ctx.taskId}\``,
+    "2. Continue your work on the existing task branch following the latest instructions on the thread.",
+    completionStep,
+    `4. If you hit another blocker, reply explaining it and run \`vercel board tasks block ${ctx.taskId} "<reason>" --kind needs_input\`.`,
+  ].join("\n");
+}
+
+function buildRestoredFromParked(
+  parked: ParkedTab,
+  lifecycle: SessionLifecycle,
+  opts?: { lastLeaseRenewMs?: number },
+): {
+  restored: ActiveTask;
+  role: "impl" | "reviewer";
+  targetHandle: SessionHandle;
+  normalLabel: string;
+} {
+  const { ctx } = parked.task;
+  const implHandle = getImplHandle(parked.task.phase);
+  let restoredPhase: TaskPhase;
+  let normalLabel: string;
+  let targetHandle: SessionHandle;
+  let role: "impl" | "reviewer";
+
+  if (
+    parked.task.phase.kind === "reviewing" &&
+    parked.tabId === parked.task.phase.reviewer.handle.tabId
+  ) {
+    const revPhase = parked.task.phase;
+    restoredPhase = {
+      kind: "reviewing",
+      round: revPhase.round,
+      impl: revPhase.impl,
+      reviewer: {
+        handle: revPhase.reviewer.handle,
+        lifecycle,
+      },
+    };
+    normalLabel = formatReviewTabLabel(
+      ctx.taskId,
+      revPhase.reviewer.handle.runtime.profileName,
+      revPhase.round,
+    );
+    targetHandle = revPhase.reviewer.handle;
+    role = "reviewer";
+  } else if (parked.task.phase.kind === "fixing") {
+    restoredPhase = {
+      kind: "fixing",
+      round: parked.task.phase.round,
+      impl: { handle: implHandle, lifecycle },
+    };
+    normalLabel = getImplTabLabel(ctx, restoredPhase);
+    targetHandle = implHandle;
+    role = "impl";
+  } else {
+    restoredPhase = {
+      kind: "implementing",
+      impl: { handle: implHandle, lifecycle },
+    };
+    normalLabel = getImplTabLabel(ctx, restoredPhase);
+    targetHandle = implHandle;
+    role = "impl";
+  }
+
+  const restored: ActiveTask = {
+    ...parked.task,
+    phase: restoredPhase,
+    ...(opts?.lastLeaseRenewMs !== undefined ? { lastLeaseRenewMs: opts.lastLeaseRenewMs } : {}),
+  };
+
+  return { restored, role, targetHandle, normalLabel };
+}
+
 /**
  * Pure, deterministic reconciliation for a parked ([BLOCKED] / [FAILED]) tab.
  * - Auto-closes and frees the slot/repo lock when the Board task reaches completed/canceled.
  * - Removes the parked entry if the human manually closed the tab in Sheprd.
  * - Restores a blocked tab back to active tracking if the task returns to claimed with the
  *   same live agent session still running in that tab.
+ * - Re-claims and wakes (or restarts in pane) a blocked tab when `vercel board tasks unblock`
+ *   returns the task to `ready` and this machine still owns routing and has a free worker slot.
  */
 export function stepParkedTab(parked: ParkedTab, obs: ParkedTabObservation): ParkedTabStepOutcome {
   const { ctx } = parked.task;
@@ -800,53 +916,56 @@ export function stepParkedTab(parked: ParkedTab, obs: ParkedTabObservation): Par
       obs.boardAssignee !== ctx.boardProfile;
 
     if (!ownedByOther) {
-      let restoredPhase: TaskPhase;
-      let normalLabel: string;
-
-      if (
-        parked.task.phase.kind === "reviewing" &&
-        parked.tabId === parked.task.phase.reviewer.handle.tabId
-      ) {
-        const revPhase = parked.task.phase;
-        restoredPhase = {
-          kind: "reviewing",
-          round: revPhase.round,
-          impl: revPhase.impl,
-          reviewer: {
-            handle: revPhase.reviewer.handle,
-            lifecycle: { kind: "running" },
-          },
-        };
-        normalLabel = formatReviewTabLabel(
-          ctx.taskId,
-          revPhase.reviewer.handle.runtime.profileName,
-          revPhase.round,
-        );
-      } else if (parked.task.phase.kind === "fixing") {
-        restoredPhase = {
-          kind: "fixing",
-          round: parked.task.phase.round,
-          impl: { handle: implHandle, lifecycle: { kind: "running" } },
-        };
-        normalLabel = getImplTabLabel(ctx, restoredPhase);
-      } else {
-        restoredPhase = {
-          kind: "implementing",
-          impl: { handle: implHandle, lifecycle: { kind: "running" } },
-        };
-        normalLabel = getImplTabLabel(ctx, restoredPhase);
-      }
-
-      const restored: ActiveTask = {
-        ...parked.task,
-        phase: restoredPhase,
-      };
+      const { restored, normalLabel } = buildRestoredFromParked(parked, { kind: "running" });
       return {
         status: "unpark",
         restored,
         effects: [{ type: "rename_tab", tabId: parked.tabId, label: normalLabel }],
       };
     }
+  }
+
+  if (
+    parked.reason === "blocked" &&
+    obs.boardState === "ready" &&
+    (obs.hasWorkerSlot ?? true) &&
+    (obs.matchesThisMachine ?? true)
+  ) {
+    const isReviewerTab =
+      parked.task.phase.kind === "reviewing" &&
+      parked.tabId === parked.task.phase.reviewer.handle.tabId;
+    const role: "impl" | "reviewer" = isReviewerTab ? "reviewer" : "impl";
+    const resumePrompt = buildUnblockedResumePrompt(ctx, role);
+    const resumeMode: ParkedResumeMode = !obs.parkedAgentAlive
+      ? "restart_in_pane"
+      : obs.parkedAgentStatus === "blocked"
+        ? "await_ready"
+        : "prompt_live";
+    const initialLifecycle: SessionLifecycle =
+      resumeMode === "await_ready"
+        ? {
+            kind: "awaiting_prompt",
+            promptText: resumePrompt,
+            sinceMs: obs.nowMs,
+            uiBlockedNotified: false,
+          }
+        : { kind: "running" };
+    const { restored, targetHandle, normalLabel } = buildRestoredFromParked(
+      parked,
+      initialLifecycle,
+      { lastLeaseRenewMs: obs.nowMs },
+    );
+
+    return {
+      status: "reclaim_and_unpark",
+      restored,
+      role,
+      targetHandle,
+      normalLabel,
+      resumeMode,
+      resumePrompt,
+      effects: [],
+    };
   }
 
   return { status: "keep", effects: [] };

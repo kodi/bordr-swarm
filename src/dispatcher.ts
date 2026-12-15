@@ -63,6 +63,7 @@ import {
 } from "./lib/review.ts";
 import {
   formatTabLabel,
+  matchesMachineLabels,
   renderWorkerPrompt,
   resolveTaskRouting,
   reviewerBoardProfile,
@@ -1119,6 +1120,12 @@ export class SwarmDispatcher {
       (this.swarm.workerDefaults.startupTimeoutSeconds ?? DEFAULT_STARTUP_TIMEOUT_SECONDS) * 1000;
     const deps = this.getEffectDeps();
 
+    const machineCfg = this.swarm.machines[this.machineName];
+    // Snapshot active tasks before reconciling parked tabs so a task that just unparked
+    // (especially via `reclaim_and_unpark`) is not immediately stepped with stale pre-unpark
+    // Board state (`ready`) or pre-prompt agent status (`idle`) in the same tick.
+    const activeAtReconcileStart = [...this.activeWorkers.values()];
+
     // Reconcile parked tabs (auto-close completed/canceled, unpark resumed, prune manually closed)
     for (const [taskId, parked] of this.parkedTabs.entries()) {
       const boardTask = tasksById.get(taskId);
@@ -1126,6 +1133,21 @@ export class SwarmDispatcher {
       const revHandle = getReviewerHandle(parked.task.phase);
       const parkedPaneId =
         revHandle && parked.tabId === revHandle.tabId ? revHandle.paneId : implHandle.paneId;
+      const parkedAgent = agentsByPane.get(parkedPaneId) ?? null;
+      const project = this.projects.projects[parked.projectSlug];
+      const matchesThisMachine =
+        boardTask && machineCfg
+          ? matchesMachineLabels(
+              boardTask.labels,
+              this.machineName,
+              machineCfg,
+              project?.defaultMachine ?? "",
+            ).matched
+          : true;
+      const hasWorkerSlot =
+        !this.dryRun &&
+        !this.stopping &&
+        (machineCfg ? this.activeWorkers.size < machineCfg.maxWorkers : false);
 
       const outcome = stepParkedTab(parked, {
         boardState: boardTask?.state ?? "unknown",
@@ -1133,14 +1155,17 @@ export class SwarmDispatcher {
         parkedTabExists: tabIds.has(parked.tabId),
         implTabExists: tabIds.has(implHandle.tabId),
         reviewerTabExists: revHandle ? tabIds.has(revHandle.tabId) : false,
-        parkedAgentAlive: agentsByPane.has(parkedPaneId),
+        parkedAgentAlive: parkedAgent !== null,
+        parkedAgentStatus: parkedAgent?.status ?? null,
+        hasWorkerSlot,
+        matchesThisMachine,
         nowMs,
       });
 
       await applyParkedTabOutcome(deps, parked, outcome, nowMs);
     }
 
-    for (const task of this.activeWorkers.values()) {
+    for (const task of activeAtReconcileStart) {
       const boardTask = tasksById.get(task.ctx.taskId);
       const implHandle = getImplHandle(task.phase);
       const revHandle = getReviewerHandle(task.phase);

@@ -1787,4 +1787,193 @@ describe("SwarmDispatcher mocked lifecycle", () => {
       fx.cleanup();
     }
   });
+
+  it("re-claims, unparks, refreshes seen replies, and wakes the live worker when a parked [BLOCKED] task is unblocked to ready", async () => {
+    const fx = createLifecycleFixture({ reviewer: true });
+    try {
+      const statePath = join(fx.tmpBase, "dispatcher-unblock-ready.json");
+      const board = createFakeBoard([
+        {
+          id: "601",
+          channel: "projects/repo-a",
+          state: "ready",
+          text: "Needs decision",
+          labels: {},
+        },
+      ]);
+      const herdr = createFakeHerdr(FIXTURE_WORKSPACES);
+
+      const d = makeFixtureDispatcher(fx, board, herdr, { statePath });
+      await d.tick();
+      assert.ok(d.activeWorkers.has("601"));
+      const tabId = [...herdr.openTabs.keys()][0]!;
+
+      // Task blocks (e.g. review cap reached or worker blocked) -> parked as [BLOCKED]
+      board.tasks.get("601")!.state = "blocked";
+      board.tasks.get("601")!.assignee = undefined;
+      herdr.setAgentStatus("w-601", "idle");
+      await d.tick();
+      assert.equal(d.activeWorkers.size, 0);
+      assert.ok(d.parkedTabs.has("601"));
+      assert.equal(herdr.openTabs.get(tabId)?.label, "[BLOCKED] task-601 (claude)");
+
+      // Lead replies (even mentioning STATUS: READY_FOR_REVIEW) and runs `tasks unblock` -> state becomes ready
+      board.postReply(
+        "601",
+        "Approved: do one final fix round. Do not post STATUS: READY_FOR_REVIEW until done.",
+        "lead",
+      );
+      board.tasks.get("601")!.state = "ready";
+      board.tasks.get("601")!.assignee = undefined;
+
+      const promptsBefore = herdr.calls.filter((c) => c[0] === "agent" && c[1] === "prompt").length;
+      const claimsBefore = board.callsFor("claim", "601").length;
+
+      // Simulate restart before unblock is observed (the exact live recovery path)
+      const d2 = makeFixtureDispatcher(fx, board, herdr, { statePath });
+      assert.ok(d2.parkedTabs.has("601"), "restored parked tab from persisted state");
+
+      await d2.tick();
+
+      assert.equal(
+        board.callsFor("claim", "601").length,
+        claimsBefore + 1,
+        "should re-claim the unblocked task exactly once",
+      );
+      assert.equal(board.tasks.get("601")!.state, "claimed");
+      assert.equal(board.tasks.get("601")!.assignee, "worker-worker-machine-601");
+      assert.ok(!d2.parkedTabs.has("601"), "task should be removed from parkedTabs");
+      assert.ok(d2.activeWorkers.has("601"), "task should be restored to activeWorkers");
+      assert.equal(herdr.openTabs.get(tabId)?.label, "task-601 (claude)");
+
+      const promptsAfter = herdr.calls.filter((c) => c[0] === "agent" && c[1] === "prompt");
+      assert.equal(promptsAfter.length, promptsBefore + 1, "live agent should be woken once");
+      assert.equal(promptsAfter.at(-1)?.[2], "w-601");
+      assert.match(promptsAfter.at(-1)?.[3] ?? "", /vercel board read 601/);
+
+      // Next tick: pre-unblock Lead reply mentioning STATUS: READY_FOR_REVIEW must NOT trigger a reviewer spawn
+      herdr.setAgentStatus("w-601", "working");
+      await d2.tick();
+      assert.equal(
+        herdr.openTabs.size,
+        1,
+        "no spurious reviewer tab spawned from pre-unblock reply",
+      );
+      assert.equal(d2.activeWorkers.get("601")?.phase.kind, "implementing");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("keeps parked [BLOCKED] tab untouched if re-claim fails or task was reassigned to another machine", async () => {
+    const fx = createLifecycleFixture();
+    try {
+      const board = createFakeBoard([
+        { id: "602", channel: "projects/repo-a", state: "ready", text: "Contended", labels: {} },
+      ]);
+      const herdr = createFakeHerdr(FIXTURE_WORKSPACES);
+
+      let failNextClaim = false;
+      const gatedRunner: ExecRunner = async (cmd, args, opts) => {
+        if (failNextClaim && args[1] === "tasks" && args[2] === "claim" && args[3] === "602") {
+          failNextClaim = false;
+          throw new Error("already claimed by another host");
+        }
+        return board.runner(cmd, args, opts);
+      };
+
+      const d = new SwarmDispatcher({
+        repoRoot: fx.tmpBase,
+        swarm: fx.swarm,
+        projects: fx.projects,
+        machineName: "worker-machine",
+        board: new BoardClient({ scope: "test-team" }, gatedRunner),
+        herdr: new HerdrClient({ target: "local" }, herdr.runner),
+        promptTemplate: "Work on {{TASK_ID}}",
+        availableAgentKinds: new Set(["claude"]),
+        dryRun: false,
+      });
+
+      await d.tick();
+      const tabId = [...herdr.openTabs.keys()][0]!;
+      board.tasks.get("602")!.state = "blocked";
+      board.tasks.get("602")!.assignee = undefined;
+      herdr.setAgentStatus("w-602", "idle");
+      await d.tick();
+      assert.ok(d.parkedTabs.has("602"));
+
+      const promptsBefore = herdr.calls.filter((c) => c[0] === "agent" && c[1] === "prompt").length;
+
+      // 1) Task reassigned to another machine while blocked -> must not claim or wake
+      board.tasks.get("602")!.labels = { machine: "other-host" };
+      board.tasks.get("602")!.state = "ready";
+      await d.tick();
+      assert.ok(d.parkedTabs.has("602"));
+      assert.equal(d.activeWorkers.size, 0);
+      assert.equal(herdr.openTabs.get(tabId)?.label, "[BLOCKED] task-602 (claude)");
+      assert.equal(
+        herdr.calls.filter((c) => c[0] === "agent" && c[1] === "prompt").length,
+        promptsBefore,
+      );
+
+      // 2) Label matches again, but claim loses a race -> stays parked, no prompt sent
+      board.tasks.get("602")!.labels = {};
+      failNextClaim = true;
+      await d.tick();
+      assert.ok(d.parkedTabs.has("602"));
+      assert.equal(d.activeWorkers.size, 0);
+      assert.equal(herdr.openTabs.get(tabId)?.label, "[BLOCKED] task-602 (claude)");
+      assert.equal(
+        herdr.calls.filter((c) => c[0] === "agent" && c[1] === "prompt").length,
+        promptsBefore,
+      );
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("restarts an exited agent in pane when a parked [BLOCKED] task is unblocked to ready", async () => {
+    const fx = createLifecycleFixture();
+    try {
+      const board = createFakeBoard([
+        { id: "603", channel: "projects/repo-a", state: "ready", text: "Dead agent", labels: {} },
+      ]);
+      const herdr = createFakeHerdr(FIXTURE_WORKSPACES);
+      const d = makeFixtureDispatcher(fx, board, herdr);
+
+      await d.tick();
+      const tabId = [...herdr.openTabs.keys()][0]!;
+      const paneId = [...herdr.liveAgents.keys()][0]!;
+
+      board.tasks.get("603")!.state = "blocked";
+      board.tasks.get("603")!.assignee = undefined;
+      await d.tick();
+      assert.ok(d.parkedTabs.has("603"));
+
+      // Agent exits while tab remains open
+      herdr.liveAgents.delete(paneId);
+      board.tasks.get("603")!.state = "ready";
+
+      const startsBefore = herdr.calls.filter((c) => c[0] === "agent" && c[1] === "start").length;
+      const promptsBefore = herdr.calls.filter((c) => c[0] === "agent" && c[1] === "prompt").length;
+
+      await d.tick();
+
+      assert.ok(!d.parkedTabs.has("603"));
+      assert.ok(d.activeWorkers.has("603"));
+      assert.equal(herdr.openTabs.get(tabId)?.label, "task-603 (claude)");
+      assert.equal(
+        herdr.calls.filter((c) => c[0] === "agent" && c[1] === "start").length,
+        startsBefore + 1,
+        "should restart agent in the existing pane",
+      );
+      assert.equal(
+        herdr.calls.filter((c) => c[0] === "agent" && c[1] === "prompt").length,
+        promptsBefore + 1,
+        "should deliver resume prompt to restarted agent",
+      );
+    } finally {
+      fx.cleanup();
+    }
+  });
 });
